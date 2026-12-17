@@ -264,7 +264,7 @@ fn what_needs_no_route_gets_none() {
 }
 
 #[test]
-fn only_steam_is_taken_off_the_wrong_connection_and_once() {
+fn programs_with_a_rule_are_taken_off_the_wrong_connection_once() {
     let mut t = test();
     let loader = Rule::new(r"C:\l\loader.exe", Target::Link(id("eth")));
     t.update(&config(Some("phone"), vec![steam_to("eth"), loader])).unwrap();
@@ -272,10 +272,11 @@ fn only_steam_is_taken_off_the_wrong_connection_and_once() {
     let right = Conn { local: "192.168.1.5:50100".parse().unwrap(), ..wrong };
     let chat = Conn { remote: format!("{SERVER}:27017").parse().unwrap(), ..wrong };
     let opening = Conn { local: "172.20.10.3:50101".parse().unwrap(), open: false, ..wrong };
-    let all = [wrong, right, chat, opening, conn(LOADER, "172.20.10.3", "8.7.6.5")];
+    let loader = conn(LOADER, "172.20.10.3", "8.7.6.5");
+    let all = [wrong, right, chat, opening, loader, conn(BROWSER, "172.20.10.3", "8.7.6.6")];
     t.poll(&all);
     t.poll(&all);
-    assert_eq!(t.pc.borrow().closed, [wrong]);
+    assert_eq!(t.pc.borrow().closed, [wrong, chat, loader]);
 }
 
 #[test]

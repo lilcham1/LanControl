@@ -23,7 +23,7 @@ The pill at the top right says what LanControl is doing:
 | Pill | Meaning |
 |---|---|
 | **Starting…** | LanControl is getting ready. |
-| **Routing on** | Your rules apply to new connections. |
+| **Routing on** | Your rules apply. |
 | **No rules** | There is nothing to do: every program uses Windows' default connection. |
 | **Rules paused** | You have paused all your rules. Every program uses Windows' default connection. |
 | **Anti-cheat mode** | LanControl routes without its network driver, and the driver is not loaded. |
@@ -116,9 +116,15 @@ them.
 program stays the same, so the panel opens at the connections. A connection that
 is unplugged or gone stays in the rule, shown in grey, until you untick it.
 
-Rules apply to **new** connections. Anything the program already had open keeps
-using the connection it started on, so restart the program (or start a new
-download) to see a new rule take effect.
+A rule applies right away, also to a program that already runs: LanControl
+closes the program's connections that are on another connection, and the
+program opens new ones on the right one. Browsers, Steam and most apps do that by
+themselves, so you notice at most a short pause. Two exceptions keep their
+connection until they end:
+
+- Game traffic and calls (UDP), so a match in progress is not cut off. The next
+  match uses the new connection.
+- IPv6 connections, which Windows does not let LanControl close.
 
 If none of a rule's connections can be used, the program uses Windows' default
 connection until one is back.

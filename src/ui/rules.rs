@@ -386,7 +386,7 @@ fn describe_tag(resp: Response, galley: &Galley, program: &str, paused: bool, s:
 }
 
 fn paused_text(program: &str) -> String {
-    format!("This rule is paused, so new connections of {program} use Windows' default connection.")
+    format!("This rule is paused, so {program} uses Windows' default connection.")
 }
 
 /// What happens to a rule's program after a failure, whatever the rule says.
@@ -513,7 +513,7 @@ mod tests {
         for label in ["Wi-Fi, not connected", "Combined", "Paused"] {
             let at = h.node(label);
             let tip = h.tooltip(at).concat();
-            assert!(tip.contains("is paused, so new connections of a.exe use Windows' default connection."), "{label}: {tip}");
+            assert!(tip.contains("is paused, so a.exe uses Windows' default connection."), "{label}: {tip}");
             assert!(!tip.contains("Until") && !tip.contains("spread"), "{label}: {tip}");
         }
     }

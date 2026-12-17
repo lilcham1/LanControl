@@ -45,7 +45,7 @@
 //! event. It is detached; process exit closes its sniff-only handle.
 
 use crate::config::{self, Config, Rule, Target};
-use crate::direct::{self, Direct};
+use crate::direct::{self, Conn, Direct, Net};
 use crate::divert::socket::{self, SocketEvent};
 use crate::divert::{self, Router, Shared};
 use crate::flow::{FlowTable, Route};
@@ -605,6 +605,44 @@ impl EngineCore {
         apps
     }
 
+    /// The open connections in `conns` that are on another link than their
+    /// program's rule wants, or that a rule redirected while the program has
+    /// none now. Closed, their programs open new ones, which go the right
+    /// way: so a rule applies to programs that already run. Not for a rule
+    /// without a usable link: a new connection would go the same way.
+    /// `program` gives the program of a process.
+    pub fn misplaced(&self, conns: &[Conn], mut program: impl FnMut(u32) -> Option<PathBuf>) -> Vec<Conn> {
+        let Some(flows) = lock_flows(&self.shared, COUNT_WAIT) else { return Vec::new() };
+        let mut on = Vec::new();
+        for c in conns.iter().filter(|c| c.open && !is_system_pid(c.pid) && !self.bypasses(c.remote.ip())) {
+            let Some(here) = self.links.iter().find(|l| l.has_addr(c.local.ip())) else { continue };
+            let tuple = FiveTuple { proto: Proto::Tcp, local: c.local, remote: c.remote };
+            let link = match flows.route(&tuple) {
+                Some(Route::Redirect { link, .. }) => link.clone(),
+                _ => here.id.clone(),
+            };
+            on.push((*c, link));
+        }
+        drop(flows);
+        let usable = |id: &LinkId| self.links.iter().any(|l| &l.id == id && l.usable());
+        let default = self.links.iter().find(|l| l.is_default).map(|l| l.id.clone());
+        let mut out = Vec::new();
+        for (c, link) in on {
+            let rule = program(c.pid).and_then(|p| self.cfg.rule_for(&p).cloned());
+            let wanted: Vec<LinkId> = match rule.map(|r| r.target) {
+                Some(Target::Link(id)) => vec![id],
+                Some(Target::Combined { links, .. }) => links,
+                // Back to the default link, if it was redirected.
+                None => default.iter().cloned().collect(),
+            };
+            let usable: Vec<&LinkId> = wanted.iter().filter(|id| usable(id)).collect();
+            if !usable.is_empty() && !usable.contains(&&link) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
     /// New link list: retires flows on vanished addresses and links, stores
     /// the list, and returns the UI events (back-notices, then `Links`).
     pub fn on_links(&mut self, links: Vec<Link>) -> Vec<UiEvent> {
@@ -983,6 +1021,32 @@ impl Routing {
     }
 }
 
+/// Closes connections that are on the wrong link (see
+/// [`EngineCore::misplaced`]), each once.
+#[derive(Default)]
+struct Mover {
+    net: direct::Windows,
+    closed: HashSet<Conn>,
+}
+
+impl Mover {
+    /// Call it when rules or links changed. Only while the router runs: the
+    /// new connections must be seen by it. (Anti-cheat mode does this itself.)
+    fn run(&mut self, core: &EngineCore, routing: &Routing, exes: &mut ExeCache) {
+        if routing.router.is_none() {
+            return;
+        }
+        let conns: Vec<Conn> = self.net.connections().into_iter().filter(|c| c.remote.is_ipv4()).collect();
+        self.closed.retain(|c| conns.contains(c));
+        for c in core.misplaced(&conns, |pid| exes.get(pid)) {
+            if self.closed.insert(c) {
+                let done = self.net.close(&c);
+                log_info!("moved a connection of process {} to its rule's connection: {done}", c.pid);
+            }
+        }
+    }
+}
+
 /// Counts phone data per program while there is a phone.
 #[derive(Default)]
 struct PhoneMeter {
@@ -1136,6 +1200,8 @@ fn run(config: Config, ui_tx: Sender<UiEvent>, cmd_rx: Receiver<Command>) {
     let mut mode = Mode::new();
     mode.apply(&mut core, &mut routing, send);
     let mut phone_meter = PhoneMeter::default();
+    let mut mover = Mover::default();
+    mover.run(&core, &routing, &mut exes);
     let ticker = tick(TICK);
     let mut next_stats = Instant::now() + STATS_EVERY;
     let mut last_counters = Counters::default();
@@ -1151,6 +1217,7 @@ fn run(config: Config, ui_tx: Sender<UiEvent>, cmd_rx: Receiver<Command>) {
                     routing.check_health(&mut core, send);
                     core.set_config(cfg);
                     mode.apply(&mut core, &mut routing, send);
+                    mover.run(&core, &routing, &mut exes);
                 }
                 Ok(Command::Quit) => {
                     log_info!("engine: quit requested");
@@ -1171,6 +1238,7 @@ fn run(config: Config, ui_tx: Sender<UiEvent>, cmd_rx: Receiver<Command>) {
                     if mode.direct.is_some() {
                         mode.apply(&mut core, &mut routing, send);
                     }
+                    mover.run(&core, &routing, &mut exes);
                 }
                 Ok(LinkEvent::Throughput(tp)) => send(core.on_throughput(tp)),
                 Err(_) => {
@@ -2452,6 +2520,34 @@ mod tests {
             _ => None,
         });
         assert_eq!(apps, HashMap::from([(game().unwrap(), 15), (r"C:\b\browser.exe".into(), 7)]));
+    }
+
+    #[test]
+    fn connections_on_the_wrong_link_are_found() {
+        let home = Link { v4_prefix: 24, ..wifi() };
+        let mut c = core(cfg_game_to_tether(), vec![home, tether(true)]);
+        c.on_socket_event(tcp("192.168.1.20:50000"), game(), Instant::now());
+        let conn = |pid, local: &str, remote: &str| Conn { local: local.parse().unwrap(), remote: remote.parse().unwrap(), pid, open: true };
+        let redirected = conn(1, "192.168.1.20:50000", "1.1.1.1:443");
+        let old = conn(1, "192.168.1.20:50001", "1.1.1.1:443");
+        let opening = Conn { open: false, ..conn(1, "192.168.1.20:50002", "1.1.1.1:443") };
+        let lan = conn(1, "192.168.1.20:50003", "192.168.1.9:443");
+        let browser = conn(2, "192.168.1.20:50004", "1.1.1.1:443");
+        let all = [redirected, old, opening, lan, browser];
+        let program = |pid| (pid == 1).then(|| GAME.into()).or(Some(r"C:\b\browser.exe".into()));
+        assert_eq!(c.misplaced(&all, program), [old]);
+        // No rule now: the redirected one goes back.
+        c.set_config(Config::default());
+        assert_eq!(c.misplaced(&all, program), [redirected]);
+        // Paused: the same. A rule whose link is down: nothing can be done.
+        let mut paused = cfg_game_to_tether();
+        paused.rules[0].paused = true;
+        c.set_config(paused);
+        assert_eq!(c.misplaced(&all, program), [redirected]);
+        let mut down = core(cfg_game_to_tether(), vec![wifi(), tether(false)]);
+        assert_eq!(down.misplaced(&all, program), []);
+        down.set_config(Config { rules: vec![Rule::new(GAME, Target::Link(id("{GONE}")))], ..Default::default() });
+        assert_eq!(down.misplaced(&all, program), []);
     }
 
     #[test]

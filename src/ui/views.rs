@@ -274,7 +274,7 @@ fn pill(status: Status, p: &Palette) -> (Color32, Color32, &'static str, &'stati
             p.ok,
             theme::tint(p.ok, p.panel),
             "Routing on",
-            "New connections of the programs below go out the connections you chose.",
+            "The programs below use the connections you chose, also those that already run.",
         ),
         Status::NoRules => (
             p.text_muted,

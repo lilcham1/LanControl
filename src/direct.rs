@@ -290,23 +290,24 @@ impl<N: Net> Direct<N> {
         }
     }
 
-    /// A download that began on the wrong connection would stay there for
-    /// hours. Steam goes on with it in a new one, so it loses nothing.
+    /// A connection that began on the wrong connection would stay there for
+    /// hours, so it is closed, once, and its program opens a new one, on the
+    /// right connection: a rule applies to a program that already runs too.
+    /// Only for servers moved for a rule, which other programs do not use.
     fn close_misplaced(&mut self, conns: &[Conn]) {
         self.closed.retain(|c| conns.contains(c));
         for c in conns {
             let Some(route) = self.made.iter().find(|r| r.prefix > 1 && r.dest == c.remote.ip()) else { continue };
             let link = self.links.iter().find(|l| l.if_index == route.if_index);
             let misplaced = c.open && c.remote.is_ipv4() && link.is_some_and(|l| !l.has_addr(c.local.ip()));
-            if !misplaced || ![80, 443].contains(&c.remote.port()) || self.closed.contains(c) {
+            if !misplaced || self.closed.contains(c) {
                 continue;
             }
             let program = self.net.program(c.pid);
-            let steam = program.as_deref().and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case("steam.exe"));
-            if steam {
+            if let Some(rule) = program.as_deref().and_then(|p| self.rules.rule_for(p)) {
                 self.closed.insert(*c);
                 let done = self.net.close(c);
-                log_info!("direct: closed a Steam connection that was on the wrong connection: {done}");
+                log_info!("direct: closed a connection of {} that was on the wrong connection: {done}", rule.label());
             }
         }
     }
