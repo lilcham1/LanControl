@@ -218,6 +218,10 @@ impl<N: Net> Direct<N> {
             }
         };
         let link = self.links.iter().find(|l| l.id == *id)?;
+        // A server inside the provider's network: a phone has no way there.
+        if matches!(server, IpAddr::V4(a) if a.is_private()) && crate::usage::is_phone(link) {
+            return None;
+        }
         (!self.is_main(link)).then(|| id.clone())
     }
 
@@ -385,7 +389,7 @@ fn write_file(file: &Path, routes: &[Route]) -> std::io::Result<()> {
     std::fs::write(file, routes.iter().map(|r| r.to_line() + "\n").collect::<String>())
 }
 
-/// Removes the routes that a Wirefork that did not end properly left behind.
+/// Removes the routes that a LanControl that did not end properly left behind.
 pub fn remove_leftovers(net: &mut impl Net, file: &Path) {
     let Ok(text) = std::fs::read_to_string(file) else { return };
     let left: Vec<Route> = text.lines().filter_map(Route::from_line).collect();
@@ -402,7 +406,7 @@ pub fn remove_leftovers(net: &mut impl Net, file: &Path) {
     }
 }
 
-/// Whether the WinDivert driver is in memory, loaded by Wirefork or another
+/// Whether the WinDivert driver is in memory, loaded by LanControl or another
 /// program. Only asks Windows for the name of its device.
 pub fn driver_loaded() -> bool {
     use windows::Win32::Storage::FileSystem::QueryDosDeviceW;

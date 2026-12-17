@@ -1,7 +1,7 @@
-//! Small append-only file logger: `%APPDATA%\Wirefork\wirefork.log`.
+//! Small append-only file logger: `%APPDATA%\LanControl\lancontrol.log`.
 //!
 //! One `Mutex<File>`; every line is `local time [level] [thread] module: text`.
-//! When the file passes [`MAX_BYTES`] it is renamed to `wirefork.log.1`
+//! When the file passes [`MAX_BYTES`] it is renamed to `lancontrol.log.1`
 //! (replacing an older one) and a fresh file is started, so at most ~2x the
 //! limit is kept. Writing never panics and never blocks on anything but the
 //! mutex: errors are swallowed (a logger must not take the router down).
@@ -97,9 +97,9 @@ impl FileLog {
 
 static LOG: Mutex<Option<FileLog>> = Mutex::new(None);
 
-/// `%APPDATA%\Wirefork\wirefork.log`
+/// `%APPDATA%\LanControl\lancontrol.log`
 pub fn default_path() -> PathBuf {
-    crate::config::app_dir().join("wirefork.log")
+    crate::config::app_dir().join("lancontrol.log")
 }
 
 /// Starts logging to `path`. Returns false if the file cannot be opened
@@ -126,7 +126,7 @@ fn now_text() -> String {
 
 /// Formats one log line (without newline).
 pub fn format_line(time: &str, level: Level, thread: &str, module: &str, args: fmt::Arguments<'_>) -> String {
-    let module = module.strip_prefix("wirefork::").unwrap_or(module);
+    let module = module.strip_prefix("lancontrol::").unwrap_or(module);
     format!("{time} {level} [{thread}] {module}: {args}")
 }
 
@@ -274,7 +274,7 @@ mod tests {
 
     #[test]
     fn line_format() {
-        let l = format_line("2026-12-13 10:00:00.000", Level::Warn, "divert-out", "wirefork::divert", format_args!("x={}", 5));
+        let l = format_line("2026-12-13 10:00:00.000", Level::Warn, "divert-out", "lancontrol::divert", format_args!("x={}", 5));
         assert_eq!(l, "2026-12-13 10:00:00.000 WARN  [divert-out] divert: x=5");
     }
 

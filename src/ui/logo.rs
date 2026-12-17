@@ -1,124 +1,123 @@
-//! Wirefork's logo: one path in, two ways out. Drawn in the window's header,
-//! and as pixels for the window's icon and `wirefork.ico`.
+//! LanControl's logo: a ring of two connections around a bolt. Drawn in the
+//! window's header, and as pixels for the window's icon, the tray and
+//! `lancontrol.ico`.
 //!
-//! `wirefork.ico` is made by `ui_preview --icon wirefork.ico`. Run that again
-//! after any change here: a test compares the two.
+//! `lancontrol.ico` is made by `ui_preview --icon lancontrol.ico`. Run that
+//! again after any change here: a test compares the two.
 
-use crate::ui::theme;
-use eframe::egui::epaint::CubicBezierShape;
-use eframe::egui::{Color32, IconData, Painter, Rect, Stroke, Vec2, vec2};
+use eframe::egui::{self, Color32, ColorImage, IconData, Rect, TextureHandle, Ui, Vec2, vec2};
+use std::f32::consts::TAU;
 
-/// The sizes in `wirefork.ico`.
+/// The sizes in `lancontrol.ico`.
 pub const ICO_SIZES: [usize; 6] = [16, 20, 24, 32, 48, 256];
 
-/// Where it goes, which also gives the colour.
-#[derive(Clone, Copy)]
-enum Way {
-    Up,
-    Down,
-}
+type Rgb = [f32; 3];
 
-/// A part of the logo, in a square from 0 to 1.
-enum Part {
-    /// A Bézier curve.
-    Line([Vec2; 4]),
-    Dot(Vec2),
-}
+/// Colours from the top left to the bottom right of the square.
+const TILE: [Rgb; 2] = [[30.0, 32.0, 72.0], [11.0, 12.0, 30.0]];
+const ONE: [Rgb; 2] = [[0.0, 224.0, 255.0], [64.0, 120.0, 255.0]];
+const OTHER: [Rgb; 2] = [[255.0, 190.0, 40.0], [255.0, 84.0, 110.0]];
+const BOLT: [Rgb; 2] = [[255.0; 3]; 2];
 
-const LINE_WIDTH: f32 = 0.125;
-const DOT_RADIUS: f32 = LINE_WIDTH * 1.15;
+/// A point is in a shape if it is nearer than `radius` to its path, or inside
+/// the path if that is closed. All in a square from 0 to 1.
+struct Shape {
+    colors: [Rgb; 2],
+    radius: f32,
+    path: Vec<Vec2>,
+    closed: bool,
+}
 
 /// From back to front.
-fn parts() -> [(Way, Part); 5] {
-    let line = |end| Part::Line([vec2(0.1, 0.5), vec2(0.5, 0.5), vec2(0.42, end), vec2(0.8, end)]);
-    let dot = |x, y| Part::Dot(vec2(x, y));
+fn shapes() -> [Shape; 4] {
+    let corners = |r: f32| vec![vec2(r, r), vec2(1.0 - r, r), vec2(1.0 - r, 1.0 - r), vec2(r, 1.0 - r)];
+    // Degrees clockwise from the right.
+    let arc = |from: f32, to: f32| {
+        let at = |i| Vec2::splat(0.5) + 0.345 * Vec2::angled((from + (to - from) * i as f32 / 48.0) / 360.0 * TAU);
+        (0..=48).map(at).collect()
+    };
+    let bolt = [(0.60, 0.10), (0.22, 0.57), (0.46, 0.57), (0.40, 0.90), (0.78, 0.43), (0.54, 0.43)];
+    let bolt = bolt.map(|(x, y)| vec2(x, y) * 0.62 + Vec2::splat(0.19));
     [
-        (Way::Down, line(0.8)),
-        (Way::Down, dot(0.84, 0.8)),
-        (Way::Up, line(0.2)),
-        (Way::Up, dot(0.84, 0.2)),
-        (Way::Up, dot(0.12, 0.5)),
+        Shape { colors: TILE, radius: 0.225, path: corners(0.225), closed: true },
+        Shape { colors: ONE, radius: 0.0525, path: arc(142.0, 290.0), closed: false },
+        Shape { colors: OTHER, radius: 0.0525, path: arc(322.0, 470.0), closed: false },
+        Shape { colors: BOLT, radius: 0.0175, path: bolt.to_vec(), closed: true },
     ]
 }
 
-fn color(way: Way, (up, down): (Color32, Color32)) -> Color32 {
-    match way {
-        Way::Up => up,
-        Way::Down => down,
-    }
-}
-
-pub(super) fn paint(painter: &Painter, rect: Rect, dark: bool) {
-    let at = |p: Vec2| rect.lerp_inside(p);
-    for (way, part) in parts() {
-        let color = color(way, theme::logo_colors(dark));
-        match part {
-            Part::Line(points) => {
-                let stroke = Stroke::new(rect.width() * LINE_WIDTH, color);
-                painter.add(CubicBezierShape::from_points_stroke(points.map(at), false, Color32::TRANSPARENT, stroke));
+impl Shape {
+    /// How far `p` is outside, or inside if negative.
+    fn distance(&self, p: Vec2) -> f32 {
+        let last = if self.closed { self.path.len() } else { self.path.len() - 1 };
+        let mut inside = false;
+        let mut nearest = f32::MAX;
+        for i in 0..last {
+            let (a, b) = (self.path[i], self.path[(i + 1) % self.path.len()]);
+            nearest = nearest.min(distance(p, a, b));
+            if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) {
+                inside = !inside;
             }
-            Part::Dot(center) => drop(painter.circle_filled(at(center), rect.width() * DOT_RADIUS, color)),
         }
+        if self.closed && inside { -nearest - self.radius } else { nearest - self.radius }
     }
 }
 
-/// The logo as RGBA pixels (not premultiplied), `size` wide and high. The
-/// taskbar can be light or dark, so its colours are made for both.
-fn pixels(size: usize) -> Vec<u8> {
-    // The dots reach just beyond the square, which the header has room for.
-    const FIT: f32 = 0.98;
-    let scale = size as f32 * FIT;
-    let place = |p: Vec2| (p - vec2(0.48, 0.5)) * scale + Vec2::splat(size as f32 / 2.0);
-    let shapes: Vec<(Color32, f32, Vec<Vec2>)> = parts()
-        .into_iter()
-        .map(|(way, part)| {
-            let (radius, path) = match part {
-                Part::Line(points) => (LINE_WIDTH / 2.0, (0..=64).map(|i| bezier(points, i as f32 / 64.0)).collect()),
-                Part::Dot(center) => (DOT_RADIUS, vec![center, center]),
-            };
-            (color(way, theme::ICON_COLORS), radius * scale, path.into_iter().map(place).collect())
-        })
-        .collect();
+/// Draws the logo in `rect`, sharp at any zoom.
+pub(super) fn paint(ui: &Ui, rect: Rect) {
+    let size = (rect.width() * ui.ctx().pixels_per_point()).round().max(1.0) as usize;
+    let id = egui::Id::unique("logo");
+    let kept = ui.ctx().data(|d| d.get_temp::<TextureHandle>(id)).filter(|t| t.resolution() == [size, size]);
+    let texture = kept.unwrap_or_else(|| {
+        let image = ColorImage::from_rgba_unmultiplied([size, size], &pixels(size));
+        let made = ui.ctx().load_texture("logo", image, egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(id, made.clone()));
+        made
+    });
+    let whole = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+    ui.painter().image(texture.id(), rect, whole, Color32::WHITE);
+}
+
+/// The logo as RGBA pixels (not premultiplied), `size` wide and high.
+pub fn pixels(size: usize) -> Vec<u8> {
+    let shapes = shapes();
+    let scale = size as f32;
     let mut out = Vec::with_capacity(4 * size * size);
     for y in 0..size {
         for x in 0..size {
-            let pixel = vec2(x as f32 + 0.5, y as f32 + 0.5);
+            let p = vec2(x as f32 + 0.5, y as f32 + 0.5) / scale;
+            let along = (p.x + p.y) / 2.0;
             let (mut rgb, mut alpha) = ([0.0; 3], 0.0); // premultiplied
-            for (color, radius, path) in &shapes {
-                let distance = path.windows(2).map(|s| distance(pixel, s[0], s[1])).fold(f32::MAX, f32::min);
+            for shape in &shapes {
                 // How much of the pixel is inside, near enough.
-                let cover = (radius - distance + 0.5).clamp(0.0, 1.0);
-                for (have, new) in rgb.iter_mut().zip(color.to_array()) {
-                    *have = *have * (1.0 - cover) + f32::from(new) * cover;
+                let cover = (0.5 - shape.distance(p) * scale).clamp(0.0, 1.0);
+                let [from, to] = shape.colors;
+                for (i, have) in rgb.iter_mut().enumerate() {
+                    *have = *have * (1.0 - cover) + (from[i] + (to[i] - from[i]) * along) * cover;
                 }
                 alpha = alpha * (1.0 - cover) + cover;
             }
-            out.extend(rgb.map(|c| if alpha > 0.0 { (c / alpha).round() as u8 } else { 0 }));
+            out.extend(rgb.map(|c: f32| if alpha > 0.0 { (c / alpha).round() as u8 } else { 0 }));
             out.push((alpha * 255.0).round() as u8);
         }
     }
     out
 }
 
-fn bezier([a, b, c, d]: [Vec2; 4], t: f32) -> Vec2 {
-    let s = 1.0 - t;
-    a * (s * s * s) + b * (3.0 * s * s * t) + c * (3.0 * s * t * t) + d * (t * t * t)
-}
-
 /// From `p` to the line from `a` to `b`.
 fn distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     let along = b - a;
-    let t = if along == Vec2::ZERO { 0.0 } else { ((p - a).dot(along) / along.length_sq()).clamp(0.0, 1.0) };
+    let t = ((p - a).dot(along) / along.length_sq()).clamp(0.0, 1.0);
     (p - a - along * t).length()
 }
 
-/// For the window's title bar and the taskbar; eframe makes their sizes.
+/// For the taskbar; eframe makes their sizes.
 pub fn window_icon() -> IconData {
     let size = 256;
     IconData { rgba: pixels(size), width: size as u32, height: size as u32 }
 }
 
-/// The contents of `wirefork.ico`.
+/// The contents of `lancontrol.ico`.
 pub fn ico() -> Vec<u8> {
     let images = ICO_SIZES.map(|size| (size, dib(size)));
     let mut out = Vec::new();
@@ -167,21 +166,23 @@ mod tests {
 
     #[test]
     fn the_icon_file_is_this_logo() {
-        let file = include_bytes!("../../wirefork.ico");
-        assert!(ico() == file, "run: ui_preview --icon wirefork.ico");
+        let file = include_bytes!("../../lancontrol.ico");
+        assert!(ico() == file, "run: ui_preview --icon lancontrol.ico");
     }
 
     #[test]
-    fn the_icon_has_both_ways_and_clear_corners() {
+    fn the_icon_has_two_connections_a_bolt_and_clear_corners() {
         for size in ICO_SIZES {
             let px = pixels(size);
             let at = |x: f32, y: f32| {
                 let i = 4 * ((y * size as f32) as usize * size + (x * size as f32) as usize);
-                Color32::from_rgba_unmultiplied(px[i], px[i + 1], px[i + 2], px[i + 3])
+                [px[i], px[i + 1], px[i + 2], px[i + 3]]
             };
-            let (up, down) = theme::ICON_COLORS;
-            assert_eq!((at(0.84, 0.2), at(0.84, 0.8), at(0.12, 0.5)), (up, down, up), "{size}");
-            assert_eq!((at(0.0, 0.0), at(0.99, 0.5)), (Color32::TRANSPARENT, Color32::TRANSPARENT), "{size}");
+            let ([r, _, b, _], [r2, _, b2, _]) = (at(0.155, 0.5), at(0.845, 0.5));
+            assert!(b > 200 && r < 100, "{size}: blue on the left");
+            assert!(r2 > 200 && b2 < 150, "{size}: orange on the right");
+            assert!(at(0.5, 0.5)[..3].iter().all(|c| *c > 230), "{size}: {:?}", at(0.5, 0.5));
+            assert_eq!(at(0.0, 0.0)[3], 0, "{size}");
         }
     }
 }

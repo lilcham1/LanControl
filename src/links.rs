@@ -251,7 +251,7 @@ impl RateTracker {
     /// A sample is busy at [`BUSY_BPS`] or more. On a link that is not the
     /// Windows default (`is_default` false) it is also busy at its plateau:
     /// at least [`PLATEAU_PCT`]% of the peak seen and [`PLATEAU_FLOOR_BPS`].
-    /// Such a link only carries the flows Wirefork sends there (and sockets
+    /// Such a link only carries the flows LanControl sends there (and sockets
     /// bound to it), so sustained traffic at its own ceiling is a measurement,
     /// and a slow saturated tether is learned as slow. The default link also
     /// carries every other program's background traffic, which says nothing

@@ -70,6 +70,8 @@ pub struct Harness {
     pub repaint_after: Duration,
     /// What was copied to the clipboard.
     pub copied: Vec<String>,
+    /// What the window was told to do.
+    pub commands: Vec<egui::ViewportCommand>,
     /// What the last frame told screen readers.
     tree: Option<egui::accesskit::TreeUpdate>,
 }
@@ -102,6 +104,7 @@ impl Harness {
             time: 0.0,
             repaint_after: Duration::ZERO,
             copied: Vec::new(),
+            commands: Vec::new(),
             tree: None,
         }
     }
@@ -130,6 +133,7 @@ impl Harness {
         });
         let shapes = out.shapes.clone();
         self.repaint_after = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        self.commands.extend(out.viewport_output[&egui::ViewportId::ROOT].commands.iter().cloned());
         self.tree = out.platform_output.accesskit_update.clone();
         for command in &out.platform_output.commands {
             if let egui::OutputCommand::CopyText(text) = command {

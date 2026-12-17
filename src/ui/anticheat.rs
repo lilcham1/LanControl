@@ -11,13 +11,13 @@ pub(super) const SWITCH: &str = "Anti-cheat mode";
 
 const ON_QUESTION: (&str, &str, &str) = (
     "Turn on Anti-cheat mode?",
-    "Wirefork stops using its network driver. Connections that it moved are cut, so don't do this during a match. \
+    "LanControl stops using its network driver. Connections that it moved are cut, so don't do this during a match. \
      Restart your PC afterwards.",
     "Turn on",
 );
 const OFF_QUESTION: (&str, &str, &str) = (
     "Turn off Anti-cheat mode?",
-    "Wirefork loads its network driver again. Close games with strict anti-cheat first.",
+    "LanControl loads its network driver again. Close games with strict anti-cheat first.",
     "Turn off",
 );
 const RESTART: &str = "Restart your PC before you play: the driver stays loaded until then. \
@@ -32,7 +32,7 @@ pub(super) fn mode_switch(ui: &mut Ui, s: &ViewState, w: &mut WindowState, p: &P
     if w.focus.take_if(|f| *f == FocusOn::ModeSwitch).is_some() {
         resp.request_focus();
     }
-    if resp.on_hover_text("For games whose anti-cheat may not accept Wirefork's network driver").clicked() {
+    if resp.on_hover_text("For games whose anti-cheat may not accept LanControl's network driver").clicked() {
         w.confirm_delete.close();
         w.asks_mode = !w.asks_mode;
         w.focus = w.asks_mode.then_some(FocusOn::ModeQuestion);
@@ -86,7 +86,7 @@ fn state(ui: &mut Ui, s: &ViewState, p: &Palette, out: &mut Vec<UiAction>) {
     match s.status {
         Status::RestartNeeded => ui.add(Label::new(name_text(RESTART).color(p.warn)).wrap()),
         Status::AntiCheat => ui.add(Label::new(READY).wrap()),
-        _ => ui.add(Label::new("Wirefork is getting ready.").wrap()),
+        _ => ui.add(Label::new("LanControl is getting ready.").wrap()),
     };
     ui.horizontal_wrapped(|ui| {
         ui.label("Everything uses");

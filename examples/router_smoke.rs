@@ -12,7 +12,7 @@
 //!                       handle swap (Router::reopen), the path a link change takes
 //!   --batch <n>         packets per WinDivert recv/send (default 16; 1 = no batching)
 //!   --priority <p>      WinDivert priority of the NETWORK handles (default 0)
-//!   --log <path>        log file (default %APPDATA%\Wirefork\wirefork.log, same as the app)
+//!   --log <path>        log file (default %APPDATA%\LanControl\lancontrol.log, same as the app)
 //!   --stall-after <s>   (build with --features stall-test) s seconds in, the
 //!                       next outbound packet makes divert-out block forever
 //!                       inside its busy window; the watchdog must trip
@@ -30,10 +30,10 @@
 //! secs + 5 whatever happens (exit code 4). Must run elevated.
 
 use crossbeam_channel::{RecvTimeoutError, bounded, never, unbounded};
-use wirefork::divert::{Router, RouterOptions, Shared, socket};
-use wirefork::flow::Route;
-use wirefork::links::{self, LinkEvent};
-use wirefork::{deadline, log_error, log_info, logging};
+use lancontrol::divert::{Router, RouterOptions, Shared, socket};
+use lancontrol::flow::Route;
+use lancontrol::links::{self, LinkEvent};
+use lancontrol::{deadline, log_error, log_info, logging};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::process::exit;
@@ -190,7 +190,7 @@ fn main() {
     say!("routing new {exe} connections via {} ({target}) for {}s; Ctrl+C to stop", link.name, args.secs);
     #[cfg(feature = "stall-test")]
     if let Some(after) = args.stall_after {
-        use wirefork::divert::stall;
+        use lancontrol::divert::stall;
         let mode = if args.stall_flows { stall::Mode::HoldFlows } else { stall::Mode::Park };
         stall::arm(start + after, mode);
         say!("stall armed: divert-out blocks ({mode:?}) at the first outbound packet after t={}s", after.as_secs());
@@ -221,7 +221,7 @@ fn main() {
             break;
         }
         #[cfg(feature = "stall-test")]
-        if !stall_seen && let Some(at) = wirefork::divert::stall::began_at() {
+        if !stall_seen && let Some(at) = lancontrol::divert::stall::began_at() {
             stall_seen = true;
             say!("t={:.3}s stall begins (divert-out)", secs_at(at));
         }
@@ -276,7 +276,7 @@ fn main() {
         if ev.pid == 0 || ev.pid == 4 {
             continue;
         }
-        let name = wirefork::procs::exe_path(ev.pid)
+        let name = lancontrol::procs::exe_path(ev.pid)
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
             .unwrap_or_default();
         let t = ev.tuple;

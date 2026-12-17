@@ -74,7 +74,7 @@ fn counter(ui: &mut Ui, s: &ViewState, used: u64, w: &mut WindowState, p: &Palet
             if w.focus.take_if(|f| *f == FocusOn::PhoneButton).is_some() {
                 button.request_focus();
             }
-            if button.on_hover_text("Wirefork warns you at 80% and at 100%").clicked() {
+            if button.on_hover_text("LanControl warns you at 80% and at 100%").clicked() {
                 w.phone = Some(PhoneDraft::new(used, s.config));
                 w.focus = Some(FocusOn::PhoneLimit);
             }
@@ -115,7 +115,7 @@ fn settings(ui: &mut Ui, mut draft: PhoneDraft, w: &mut WindowState, p: &Palette
         draft.used_changed |= field(ui, "Used so far", used).changed();
     });
     ui.add_space(2.0);
-    ui.label(RichText::new("Wirefork only warns you; it does not stop the data.").small().color(p.text_muted));
+    ui.label(RichText::new("LanControl only warns you; it does not stop the data.").small().color(p.text_muted));
     let (save, cancel) = ui.horizontal(|ui| (primary_button(ui, "Save", p), ui.add(Button::new("Cancel")))).inner;
     ui.add_space(4.0);
     w.phone = Some(draft);

@@ -1,6 +1,6 @@
-# Wirefork — user guide
+# LanControl — user guide
 
-Wirefork lets you choose which internet connection each program uses on this PC:
+LanControl lets you choose which internet connection each program uses on this PC:
 Ethernet, Wi‑Fi or a phone tether. For example, Dota can stay on Ethernet while
 a Steam download goes over the phone, or a download can be spread over several
 connections at once.
@@ -8,25 +8,25 @@ connections at once.
 ## Starting it
 
 Unzip the download to a folder in `C:\Program Files`, for example
-`C:\Program Files\Wirefork`, and run `wirefork.exe`. Windows asks for
-administrator rights, because Wirefork uses a packet driver (WinDivert) to steer
+`C:\Program Files\LanControl`, and run `lancontrol.exe`. Windows asks for
+administrator rights, because LanControl uses a packet driver (WinDivert) to steer
 traffic. The driver files
-(`WinDivert.dll`, `WinDivert64.sys`) must sit next to `wirefork.exe`.
+(`WinDivert.dll`, `WinDivert64.sys`) must sit next to `lancontrol.exe`.
 
-Only one copy of Wirefork runs at a time. Starting it again just brings up the
+Only one copy of LanControl runs at a time. Starting it again just brings up the
 window of the copy that is already running.
 
 ## The window
 
-The pill at the top right says what Wirefork is doing:
+The pill at the top right says what LanControl is doing:
 
 | Pill | Meaning |
 |---|---|
-| **Starting…** | Wirefork is getting ready. |
+| **Starting…** | LanControl is getting ready. |
 | **Routing on** | Your rules apply to new connections. |
 | **No rules** | There is nothing to do: every program uses Windows' default connection. |
 | **Rules paused** | You have paused all your rules. Every program uses Windows' default connection. |
-| **Anti-cheat mode** | Wirefork routes without its network driver, and the driver is not loaded. |
+| **Anti-cheat mode** | LanControl routes without its network driver, and the driver is not loaded. |
 | **Restart needed** | Anti-cheat mode is on, but the driver is still loaded. Restart your PC before you play. |
 | **Stepped aside** | You have rules, but they don't apply now because something went wrong. Every program uses Windows' default connection. |
 
@@ -41,12 +41,12 @@ card:
 - **Default**: Windows uses this connection for every program without a rule.
 - **Up**: it works.
 - **No internet**: the adapter is on, but it is not connected to a router that
-  leads to the internet. This is usual for virtual adapters. Wirefork doesn't
+  leads to the internet. This is usual for virtual adapters. LanControl doesn't
   send a rule's traffic there.
 - **Down**: it is not connected.
 
 Each connection has its own colour, on its card and in your rules. Grey means
-that it can't be used now. The colours stay the same while Wirefork runs, but
+that it can't be used now. The colours stay the same while LanControl runs, but
 can differ after a restart.
 
 Adapters that are down and not used in a rule are tucked away under **Other
@@ -54,14 +54,14 @@ adapters**. Click it to see them.
 
 **IP addresses are hidden** (`••••••••`), so you can share a screenshot. The eye
 button next to **Connections** shows or hides them. They are hidden again when
-you close the window to the tray or restart Wirefork. Wirefork's log file does
+you close the window to the tray or restart LanControl. LanControl's log file does
 contain addresses, so look through it before you send it to someone.
 
 ### Phone data
 
 With a phone connected, a line below the connections shows how much data went
 over it this month. Click **Set limit** to be warned at 80% and at 100% of a
-limit, also with a Windows notification. Wirefork only warns; it does not stop
+limit, also with a Windows notification. LanControl only warns; it does not stop
 the data.
 
 - Set the day on which your phone plan's month starts.
@@ -69,8 +69,8 @@ the data.
   start in the middle of a month.
 
 The count covers everything that this PC sends and receives over a USB tether,
-also while Wirefork is closed, and over an iPhone's Wi‑Fi hotspot while Wirefork
-runs. Other Wi‑Fi hotspots look like any Wi‑Fi to Wirefork and are not counted.
+also while LanControl is closed, and over an iPhone's Wi‑Fi hotspot while LanControl
+runs. Other Wi‑Fi hotspots look like any Wi‑Fi to LanControl and are not counted.
 What the phone uses itself is not counted either, and your phone company may
 count a little differently.
 
@@ -131,17 +131,23 @@ If several rules fit a program, the closest one counts: first one for exactly
 that file, then the one for the innermost folder. If that rule is paused, no
 other rule takes over.
 
-Wirefork finds games from Steam, Riot, Xbox and Ubisoft, and apps in the Start
+LanControl finds games from Steam, Riot, Xbox and Ubisoft, and apps in the Start
 menu. Games from other stores are often in the Start menu too. It only looks at
 files on this PC. Apps from the Microsoft Store appear only while they run, and
 a rule for one can stop matching when the app updates.
 
+#### Windows Update
+
+Pick **Windows Update and Store** in the list to choose the connection for
+Windows' updates. The same parts of Windows also download apps for the Microsoft
+Store and the Xbox app, so the rule is for those too.
+
 #### Games with strict anti-cheat
 
 Some games are marked **Anti-cheat**: they have an anti-cheat that may not accept
-Wirefork's network driver. Before you play one of these, use
+LanControl's network driver. Before you play one of these, use
 [Anti-cheat mode](#anti-cheat-mode). The mark is a hint: a game without it can
-have an anti-cheat that Wirefork does not know.
+have an anti-cheat that LanControl does not know.
 
 **Devices on your home network**, such as a printer or a network drive, stay
 within reach of a program with a rule. If the connection you chose is not on
@@ -150,15 +156,15 @@ default connection. This works for the network that your default connection is
 on.
 
 > Tip: leave games on your default connection for the best ping. Programs
-> without a rule are only watched by Wirefork, never rerouted.
+> without a rule are only watched by LanControl, never rerouted.
 
 ### Anti-cheat mode
 
-With this switch on, Wirefork never loads its network driver, also not when it
+With this switch on, LanControl never loads its network driver, also not when it
 starts with Windows. It uses Windows' own routing table instead, as a VPN does.
 
 1. Turn on **Anti-cheat mode** at the bottom of the window. Don't do it during a
-   match: connections that Wirefork moved are cut.
+   match: connections that LanControl moved are cut.
 2. Choose the connection for your game after **Everything uses**.
 3. **Restart the PC.** The driver stays loaded until then. Choose *Restart*, not
    *Shut down*, as that can keep it loaded.
@@ -170,7 +176,7 @@ Your rules work differently in this mode:
 
 - Games and calls always use the connection you chose, whatever their rule says.
 - Rules move downloads and web traffic, one server at a time. The first
-  connection to a server still uses the chosen connection. Wirefork reconnects
+  connection to a server still uses the chosen connection. LanControl reconnects
   Steam's downloads by itself; in other programs, pause and resume a download.
 - A server that a program without that rule uses too stays on the chosen
   connection.
@@ -178,19 +184,19 @@ Your rules work differently in this mode:
 - Programs without a rule use the chosen connection too. If that is your phone,
   their traffic counts as phone data.
 
-Wirefork can't promise that every anti-cheat accepts this. Try a game in its
+LanControl can't promise that every anti-cheat accepts this. Try a game in its
 menu or practice mode first.
 
 Turn the mode off to get the exact rules back. Windows' own routing also comes
-back then, and when you quit Wirefork.
+back then, and when you quit LanControl.
 
 ### Start with Windows
 
-**Start with Windows** starts Wirefork, minimized to the tray, when you sign in.
-It then starts with administrator rights and without asking. So if Wirefork is
+**Start with Windows** starts LanControl, minimized to the tray, when you sign in.
+It then starts with administrator rights and without asking. So if LanControl is
 in a folder that other programs can change, such as Downloads, one of them could
-replace it and get those rights too. Wirefork warns you when you turn this on
-outside Program Files, and again at each start. To fix it, quit Wirefork, move
+replace it and get those rights too. LanControl warns you when you turn this on
+outside Program Files, and again at each start. To fix it, quit LanControl, move
 its folder to Program Files, start it there, and turn the option off and on
 again.
 
@@ -209,9 +215,9 @@ another button.
 
 ## Tray icon
 
-Closing the window hides Wirefork to the tray, and routing keeps running.
+Closing the window hides LanControl to the tray, and routing keeps running.
 
-- **Blue and orange**: Wirefork is routing.
+- **Blue and orange**: LanControl is routing.
 - **Grey**: it is not: it is starting, there are no rules, all are paused, or it
   stepped aside after an error. Or Anti-cheat mode needs a restart. Point at the icon to see which.
 
@@ -237,52 +243,58 @@ never show IP addresses.
 | *connection back, program using it again* | The connection is back, and the rule applies again for new connections. |
 | *connection unavailable, everything uses Windows' default connection* | In Anti-cheat mode: the connection you chose is gone. It is used again when it is back. |
 | *Couldn't change which connection everything uses…* | In Anti-cheat mode: the notice says why, for example a VPN. Windows' default connection is used. |
-| *Couldn't start routing…* | Your rules don't apply. The notice says why, for example that the driver files are missing. Fix that and restart Wirefork. |
-| *Routing stopped after an internal error…* or *…repeated internal errors…* | Wirefork found a problem in its own packet handling and stepped aside, so your internet keeps working. Restart Wirefork to use your rules again. Saving a changed rule also tries again, but not after three failures in a short time. Details are in the log. |
-| *Couldn't update routing for a changed connection…* | After a connection changed, Wirefork couldn't update its packet filters. Programs with a rule may fail to connect until it succeeds. Wirefork keeps retrying; programs without a rule are not affected. If it persists, quit and restart Wirefork. |
+| *Couldn't start routing…* | Your rules don't apply. The notice says why, for example that the driver files are missing. Fix that and restart LanControl. |
+| *Routing stopped after an internal error…* or *…repeated internal errors…* | LanControl found a problem in its own packet handling and stepped aside, so your internet keeps working. Restart LanControl to use your rules again. Saving a changed rule also tries again, but not after three failures in a short time. Details are in the log. |
+| *Couldn't update routing for a changed connection…* | After a connection changed, LanControl couldn't update its packet filters. Programs with a rule may fail to connect until it succeeds. LanControl keeps retrying; programs without a rule are not affected. If it persists, quit and restart LanControl. |
 | *Routing updated for the changed connections* | The update that failed before has worked. |
-| *Settings file was invalid…* or *Could not read the settings file…* | Wirefork started with no rules. Your old `config.toml` was copied to `config.toml.bad-<time>`. If that wasn't possible, it is copied before your next change is saved, and nothing is saved until that works or the file is gone. |
-| *Wirefork will start elevated at logon from…* | See [Start with Windows](#start-with-windows). |
+| *Settings file was invalid…* or *Could not read the settings file…* | LanControl started with no rules. Your old `config.toml` was copied to `config.toml.bad-<time>`. If that wasn't possible, it is copied before your next change is saved, and nothing is saved until that works or the file is gone. |
+| *LanControl will start elevated at logon from…* | See [Start with Windows](#start-with-windows). |
 
 ## Safety
 
-Wirefork is built so that a problem in Wirefork never takes your internet
+LanControl is built so that a problem in LanControl never takes your internet
 down:
 
 - If any part of its packet handling stops, crashes or is stuck for more than
-  about a second, Wirefork stops intercepting traffic. Everything then flows
+  about a second, LanControl stops intercepting traffic. Everything then flows
   normally, without rules, and you get a notice.
-- Quitting Wirefork, or a crash, has the same effect: all traffic goes back to
+- Quitting LanControl, or a crash, has the same effect: all traffic goes back to
   normal. Closing the window does not quit; see [Tray icon](#tray-icon).
 - In [Anti-cheat mode](#anti-cheat-mode), quitting does the same. After a crash
-  everything stays on the connection you chose until you start Wirefork again or
+  everything stays on the connection you chose until you start LanControl again or
   restart the PC.
 
 ## Limits
 
 - **No true bonding.** A single download stream can't go faster than the one
   connection it is on. Combined helps programs that open many streams at once.
-- **Per program only.** Wirefork can't route by website, port or user.
+- **Per program only.** LanControl can't route by website, port or user.
 - **IPv6** is rerouted when the target connection has a global IPv6 address.
   Otherwise that program's IPv6 traffic uses the default connection.
-- Very short connections may wait up to 15 ms the first time, while Wirefork
+- **Steam caches.** Some internet providers have their own server for Steam's
+  downloads, which other connections can't reach. While a rule sends Steam over
+  another connection than Windows' default, LanControl hides that server from
+  Steam, which then uses its public ones. This is not done in Anti-cheat mode,
+  or if Windows looks up names with encrypted DNS. A cache in your own network
+  is left alone.
+- Very short connections may wait up to 15 ms the first time, while LanControl
   decides where they go.
 
 ## Files
 
 | What | Where |
 |---|---|
-| Settings (rules, autostart) | `%APPDATA%\Wirefork\config.toml` |
-| Routes made in Anti-cheat mode, to clean up after a crash | `%APPDATA%\Wirefork\routes.txt` |
-| Phone data used this month | `%APPDATA%\Wirefork\usage.toml` |
-| Log (for troubleshooting) | `%APPDATA%\Wirefork\wirefork.log` (kept under about 5 MB; the previous one is `wirefork.log.1`) |
-| Autostart | Windows Task Scheduler task named `Wirefork` |
+| Settings (rules, autostart) | `%APPDATA%\LanControl\config.toml` |
+| Routes made in Anti-cheat mode, to clean up after a crash | `%APPDATA%\LanControl\routes.txt` |
+| Phone data used this month | `%APPDATA%\LanControl\usage.toml` |
+| Log (for troubleshooting) | `%APPDATA%\LanControl\lancontrol.log` (kept under about 5 MB; the previous one is `lancontrol.log.1`) |
+| Autostart | Windows Task Scheduler task named `LanControl` |
 
 ## Uninstalling
 
-1. Turn off **Start with Windows**, or run `schtasks /Delete /TN Wirefork /F` as
+1. Turn off **Start with Windows**, or run `schtasks /Delete /TN LanControl /F` as
    administrator.
-2. Quit Wirefork from the tray.
-3. Delete the Wirefork folder and `%APPDATA%\Wirefork`.
+2. Quit LanControl from the tray.
+3. Delete the LanControl folder and `%APPDATA%\LanControl`.
 
 The WinDivert driver unloads by itself at the next restart.

@@ -7,6 +7,7 @@ use crate::links::{Link, LinkId, Throughput};
 use crate::ui::address::Addresses;
 use crate::ui::anticheat::{mode_card, mode_switch};
 use crate::ui::cards::connections;
+use crate::ui::frame;
 use crate::ui::hues::LinkHues;
 use crate::ui::icons::{Glyph, IconCache};
 use crate::ui::input::{InputGuard, Scene};
@@ -169,6 +170,10 @@ pub enum UiAction {
 pub const WINDOW_SIZE: [f32; 2] = [760.0, 520.0];
 pub const WINDOW_MIN_SIZE: [f32; 2] = [560.0, 400.0];
 
+/// The header's height, and the space above and below what is in it.
+const HEADER: f32 = 50.0;
+const HEADER_MARGIN: i8 = 10;
+
 /// Space between two sections.
 const SECTION_GAP: f32 = 12.0;
 
@@ -192,7 +197,7 @@ pub fn main_window(ui: &mut Ui, s: &ViewState, icons: &mut IconCache, w: &mut Wi
         ui.disable();
     }
     let bar = |y| Frame::new().fill(p.panel).inner_margin(Margin::symmetric(theme::PAGE_MARGIN, y));
-    Panel::top("header").resizable(false).frame(bar(10)).show(ui, |ui| header(ui, s, &p));
+    Panel::top("header").resizable(false).frame(bar(HEADER_MARGIN)).show(ui, |ui| header(ui, s, &p));
     Panel::bottom("footer").resizable(false).frame(bar(7)).show(ui, |ui| footer(ui, s, w, &p, &mut out));
     CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ui, |ui| {
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -223,6 +228,7 @@ pub fn main_window(ui: &mut Ui, s: &ViewState, icons: &mut IconCache, w: &mut Wi
             None => {}
         }
     }
+    frame::window_frame(ui.ctx(), HEADER, &p);
     note_focus(ui.ctx());
     out
 }
@@ -238,19 +244,26 @@ pub(super) fn add_rule_button(ui: &mut Ui, focus: &mut Option<FocusOn>, p: &Pale
 }
 
 fn header(ui: &mut Ui, s: &ViewState, p: &Palette) {
+    // First, so that what is in the header is above it.
+    let bar = ui.max_rect().expand2(vec2(f32::from(theme::PAGE_MARGIN), f32::from(HEADER_MARGIN)));
+    frame::title_bar(ui, bar.with_max_y(bar.top() + HEADER));
     ui.horizontal(|ui| {
+        ui.set_min_height(HEADER - 2.0 * f32::from(HEADER_MARGIN));
         ui.spacing_mut().item_spacing.x = 10.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-        logo::paint(ui.painter(), rect, ui.visuals().dark_mode);
-        ui.label(RichText::new("Wirefork").heading());
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| status_pill(ui, s.status, p));
+        logo::paint(ui, rect);
+        ui.label(RichText::new("LanControl").heading());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(frame::BUTTONS_WIDTH - f32::from(theme::PAGE_MARGIN) + 10.0);
+            status_pill(ui, s.status, p);
+        });
     });
 }
 
 /// The pill's text colour, fill, text and explanation.
 fn pill(status: Status, p: &Palette) -> (Color32, Color32, &'static str, &'static str) {
     match status {
-        Status::Starting => (p.text_muted, p.card_hover, "Starting…", "Wirefork is getting ready to route."),
+        Status::Starting => (p.text_muted, p.card_hover, "Starting…", "LanControl is getting ready to route."),
         Status::RoutingOn => (
             p.ok,
             theme::tint(p.ok, p.panel),
@@ -273,20 +286,20 @@ fn pill(status: Status, p: &Palette) -> (Color32, Color32, &'static str, &'stati
             p.warn,
             theme::tint(p.warn, p.panel),
             "Stepped aside",
-            "Wirefork is not routing, so every program uses Windows' default connection. \
-             The log says why. Restart Wirefork to try again.",
+            "LanControl is not routing, so every program uses Windows' default connection. \
+             The log says why. Restart LanControl to try again.",
         ),
         Status::AntiCheat => (
             p.ok,
             theme::tint(p.ok, p.panel),
             "Anti-cheat mode",
-            "Wirefork routes without its network driver, and the driver is not loaded.",
+            "LanControl routes without its network driver, and the driver is not loaded.",
         ),
         Status::RestartNeeded => (
             p.warn,
             theme::tint(p.warn, p.panel),
             "Restart needed",
-            "The network driver is still loaded, by Wirefork before or by another program. \
+            "The network driver is still loaded, by LanControl before or by another program. \
              Restart your PC before you play a game with strict anti-cheat.",
         ),
     }
@@ -341,7 +354,7 @@ fn footer(ui: &mut Ui, s: &ViewState, w: &mut WindowState, p: &Palette, out: &mu
         mode_switch(ui, s, w, p);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(RichText::new(format!("v{}", s.version)).small().color(p.text_muted));
-            let hint = "Opens the folder with Wirefork's log and settings";
+            let hint = "Opens the folder with LanControl's log and settings";
             if quiet_button(ui, "Open log folder", p).on_hover_text(hint).clicked() {
                 out.push(UiAction::OpenLogFolder);
             }
@@ -470,7 +483,7 @@ mod tests {
     #[test]
     fn the_stepped_aside_hint_promises_only_a_restart() {
         let hint = pill(Status::SteppedAside, &theme::palette(true)).3;
-        assert!(hint.contains("Restart Wirefork"), "{hint}");
+        assert!(hint.contains("Restart LanControl"), "{hint}");
         assert!(!hint.to_lowercase().contains("rule"), "{hint}");
     }
 

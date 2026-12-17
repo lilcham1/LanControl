@@ -2,16 +2,16 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=wirefork.rc");
-    println!("cargo:rerun-if-changed=wirefork.ico");
+    println!("cargo:rerun-if-changed=lancontrol.rc");
+    println!("cargo:rerun-if-changed=lancontrol.ico");
     println!("cargo:rerun-if-changed=examples.rc");
-    println!("cargo:rerun-if-changed=wirefork.manifest");
+    println!("cargo:rerun-if-changed=lancontrol.manifest");
     println!("cargo:rerun-if-changed=vendor/WinDivert");
 
     // Embed the requireAdministrator manifest into the app and the examples,
     // not into ui_preview: it only draws, and must start without a prompt.
-    // The app also gets its icon (made by `ui_preview --icon wirefork.ico`).
-    embed_resource::compile_for("wirefork.rc", ["wirefork"], embed_resource::NONE)
+    // The app also gets its icon (made by `ui_preview --icon lancontrol.ico`).
+    embed_resource::compile_for("lancontrol.rc", ["lancontrol"], embed_resource::NONE)
         .manifest_required()
         .unwrap();
     embed_resource::compile_for_examples("examples.rc", embed_resource::NONE)
@@ -19,10 +19,10 @@ fn main() {
         .unwrap();
 
     // Loaded when it is first used, so not at all in Anti-cheat mode.
-    println!("cargo:rustc-link-arg-bin=wirefork=/DELAYLOAD:WinDivert.dll");
-    println!("cargo:rustc-link-arg-bin=wirefork=delayimp.lib");
+    println!("cargo:rustc-link-arg-bin=lancontrol=/DELAYLOAD:WinDivert.dll");
+    println!("cargo:rustc-link-arg-bin=lancontrol=delayimp.lib");
     // The test build of the app does not use it at all.
-    println!("cargo:rustc-link-arg-bin=wirefork=/IGNORE:4199");
+    println!("cargo:rustc-link-arg-bin=lancontrol=/IGNORE:4199");
 
     // OUT_DIR is target/<profile>/build/<pkg>-<hash>/out; the profile dir is 3 levels up.
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());

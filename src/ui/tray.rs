@@ -18,16 +18,13 @@ pub struct Tray {
     quit_id: MenuId,
 }
 
-/// 32x32 RGBA icon: two diagonal halves, coloured while routing is active
-/// and the same in greys while it is not.
+/// 32x32 RGBA icon: the logo, coloured while routing is active and in greys
+/// while it is not.
 pub fn icon_rgba_for(active: bool) -> Vec<u8> {
-    const N: u32 = 32;
-    let mut px = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let rgb = if x + y < N { [0x1e, 0x88, 0xe5] } else { [0xfb, 0x8c, 0x00] };
-            let [r, g, b] = if active { rgb } else { [luma(rgb); 3] };
-            px.extend_from_slice(&[r, g, b, 0xff]);
+    let mut px = crate::ui::logo::pixels(32);
+    if !active {
+        for [r, g, b, _] in px.as_chunks_mut::<4>().0 {
+            [*r, *g, *b] = [luma([*r, *g, *b]); 3];
         }
     }
     px
@@ -39,16 +36,16 @@ fn luma([r, g, b]: [u8; 3]) -> u8 {
 }
 
 /// How the tray shows `status`: whether the icon is the coloured one, and the
-/// tooltip. Only while Wirefork routes is it coloured, so not yet at the start.
+/// tooltip. Only while LanControl routes is it coloured, so not yet at the start.
 pub fn look(status: Status) -> (bool, &'static str) {
     match status {
-        Status::Starting => (false, "Wirefork — Starting…"),
-        Status::RoutingOn => (true, "Wirefork — Routing on"),
-        Status::NoRules => (false, "Wirefork — No rules"),
-        Status::AllPaused => (false, "Wirefork — Rules paused"),
-        Status::AntiCheat => (true, "Wirefork — Anti-cheat mode"),
-        Status::RestartNeeded => (false, "Wirefork — Restart the PC for Anti-cheat mode"),
-        Status::SteppedAside => (false, "Wirefork — Stepped aside after an error"),
+        Status::Starting => (false, "LanControl — Starting…"),
+        Status::RoutingOn => (true, "LanControl — Routing on"),
+        Status::NoRules => (false, "LanControl — No rules"),
+        Status::AllPaused => (false, "LanControl — Rules paused"),
+        Status::AntiCheat => (true, "LanControl — Anti-cheat mode"),
+        Status::RestartNeeded => (false, "LanControl — Restart the PC for Anti-cheat mode"),
+        Status::SteppedAside => (false, "LanControl — Stepped aside after an error"),
     }
 }
 
@@ -77,7 +74,7 @@ impl Tray {
     /// Shows whether routing is active, through the icon's colour and the
     /// tooltip. Must be called on the UI thread.
     ///
-    /// Fails while there is no taskbar (Wirefork can start before Explorer
+    /// Fails while there is no taskbar (LanControl can start before Explorer
     /// does, and Explorer can restart), and is then lost: the tray keeps
     /// showing the old state. So do not call it directly but through
     /// [`TrayState::update`], which tries again. After an error either half
@@ -513,13 +510,13 @@ mod tests {
 
     #[test]
     fn the_tray_is_coloured_only_while_routing() {
-        assert_eq!(look(Status::RoutingOn), (true, "Wirefork — Routing on"));
-        assert_eq!(look(Status::NoRules), (false, "Wirefork — No rules"));
-        assert_eq!(look(Status::AllPaused), (false, "Wirefork — Rules paused"));
-        assert_eq!(look(Status::AntiCheat), (true, "Wirefork — Anti-cheat mode"));
-        assert_eq!(look(Status::RestartNeeded), (false, "Wirefork — Restart the PC for Anti-cheat mode"));
-        assert_eq!(look(Status::SteppedAside), (false, "Wirefork — Stepped aside after an error"));
-        assert_eq!(look(Status::Starting), (false, "Wirefork — Starting…"));
+        assert_eq!(look(Status::RoutingOn), (true, "LanControl — Routing on"));
+        assert_eq!(look(Status::NoRules), (false, "LanControl — No rules"));
+        assert_eq!(look(Status::AllPaused), (false, "LanControl — Rules paused"));
+        assert_eq!(look(Status::AntiCheat), (true, "LanControl — Anti-cheat mode"));
+        assert_eq!(look(Status::RestartNeeded), (false, "LanControl — Restart the PC for Anti-cheat mode"));
+        assert_eq!(look(Status::SteppedAside), (false, "LanControl — Stepped aside after an error"));
+        assert_eq!(look(Status::Starting), (false, "LanControl — Starting…"));
     }
 
     #[test]
@@ -530,22 +527,14 @@ mod tests {
 
     #[test]
     fn active_icon_is_coloured() {
-        let px = icon_rgba_for(true);
-        assert_eq!(px[..4], [0x1e, 0x88, 0xe5, 0xff]);
-        assert_eq!(px[px.len() - 4..], [0xfb, 0x8c, 0x00, 0xff]);
+        assert_eq!(icon_rgba_for(true), crate::ui::logo::pixels(32));
     }
 
     #[test]
-    fn inactive_icon_is_greyscale() {
+    fn inactive_icon_is_the_same_shape_in_greys() {
         let (on, off) = (icon_rgba_for(true), icon_rgba_for(false));
-        let (on, off) = (on.as_chunks::<4>().0, off.as_chunks::<4>().0);
-        assert!(off.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
-        // The same shape: two halves that can be told apart, as opaque.
-        let (first, last) = (off[0], off[off.len() - 1]);
-        assert!(first[0].abs_diff(last[0]) >= 24, "{first:?} {last:?}");
-        for (a, b) in on.iter().zip(off) {
-            assert_eq!(*b, if *a == on[0] { first } else { last });
-            assert_eq!(a[3], b[3]);
+        for (a, b) in on.as_chunks::<4>().0.iter().zip(off.as_chunks::<4>().0) {
+            assert_eq!(*b, [luma([a[0], a[1], a[2]]); 3].iter().copied().chain([a[3]]).collect::<Vec<_>>()[..]);
         }
     }
 }

@@ -35,6 +35,7 @@ pub fn run_with(
         // eframe calls this once it has a window that it can draw in.
         let create = |cc: &CreationContext<'_>| {
             let make = make.take().ok_or("the app was made before")?;
+            crate::ui::frame::remove_outline(cc);
             Ok(make(cc))
         };
         eframe::run_native(name, options, Box::new(create))

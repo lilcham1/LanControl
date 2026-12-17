@@ -139,14 +139,6 @@ pub fn link_hue(index: usize, dark: bool) -> Color32 {
     (if dark { HUES_DARK } else { HUES_LIGHT })[index % HUE_COUNT]
 }
 
-/// The two strands of the logo: the upper one (and the stem), and the lower.
-/// The logo's colours in an icon, which is seen on light and on dark.
-pub const ICON_COLORS: (Color32, Color32) = (rgb(0x3D7FEA), rgb(0xE08E0B));
-
-pub fn logo_colors(dark: bool) -> (Color32, Color32) {
-    if dark { (rgb(0x82B4FF), rgb(0xF0BE5A)) } else { (rgb(0x1D57C7), rgb(0xC97A00)) }
-}
-
 /// A faint wash of `color` over `surface`, for the fill of pills and chips.
 pub fn tint(color: Color32, surface: Color32) -> Color32 {
     surface.lerp_to_gamma(color, 0.12)
@@ -249,7 +241,7 @@ fn visuals(p: &Palette, dark: bool) -> Visuals {
 /// Segoe UI. They are read from the Windows folder, not shipped. Without
 /// either the window falls back to egui's built-in font. Once per context.
 fn install_fonts(ctx: &egui::Context) {
-    let done = egui::Id::unique("wirefork fonts");
+    let done = egui::Id::unique("lancontrol fonts");
     if ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(done), true)) {
         return;
     }

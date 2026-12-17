@@ -190,7 +190,7 @@ impl RemoveQuestion {
     }
 }
 
-/// The config the engine was last sent. How to start Wirefork and the
+/// The config the engine was last sent. How to start LanControl and the
 /// phone data do not concern it, and after a failure any config it gets starts the routing again.
 #[derive(Debug)]
 pub struct SentRules(Config);

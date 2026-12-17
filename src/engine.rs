@@ -25,7 +25,7 @@
 //! [`MAX_QUICK_TRIPS`] times in a row, each within [`HEALTHY_FOR`] of its
 //! start: a router that keeps failing would cost about a second of broken
 //! default-link traffic per config edit, so the UI then says to restart
-//! Wirefork instead (review #30). Counters are logged every 10 s.
+//! LanControl instead (review #30). Counters are logged every 10 s.
 //!
 //! A flow never changes route mid-life: a connection is redirected only if
 //! the router could have seen its first packet, i.e. its local address was in
@@ -58,6 +58,7 @@ use crossbeam_channel::{Receiver, Sender, never, select, tick, unbounded};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -83,7 +84,7 @@ const MONITOR_JOIN: Duration = Duration::from_secs(3);
 
 /// Shown when the router failed open (a router thread died).
 pub const FAIL_OPEN_TEXT: &str =
-    "Routing stopped after an internal error; your connections are back to normal. Details in wirefork.log.";
+    "Routing stopped after an internal error; your connections are back to normal. Details in lancontrol.log.";
 
 /// What the engine tells the UI.
 #[derive(Clone, Debug, PartialEq)]
@@ -258,7 +259,7 @@ pub struct EngineCore {
 impl EngineCore {
     pub fn new(cfg: Config, links: Vec<Link>, seed: u64) -> EngineCore {
         let shared = Arc::new(Shared::new(links.clone()));
-        EngineCore {
+        let core = EngineCore {
             cfg,
             picker: Picker::new(seed),
             links,
@@ -272,7 +273,16 @@ impl EngineCore {
             replies: HashSet::new(),
             flows_wait: FLOWS_WAIT,
             pinned_v6: PinnedV6::default(),
-        }
+        };
+        core.note_steam();
+        core
+    }
+
+    /// Tells the router whether a rule sends Steam out another link than the
+    /// default one ([`divert::dns`]).
+    fn note_steam(&self) {
+        let leaves = divert::dns::steam_leaves_default(&self.cfg, &self.links);
+        self.shared.steam_leaves_default.store(leaves, Ordering::Relaxed);
     }
 
     /// The set the link monitor must keep (see `pinned_v6`).
@@ -394,6 +404,7 @@ impl EngineCore {
             !w.links.is_empty()
         });
         self.cfg = cfg;
+        self.note_steam();
     }
 
     /// Handles one connect event; `exe` is the program path of `ev.pid`.
@@ -607,6 +618,7 @@ impl EngineCore {
         }
         self.waiting.retain(|_, w| !w.links.is_empty());
         self.links = links.clone();
+        self.note_steam();
         out.push(UiEvent::Links(links));
         out
     }
@@ -644,6 +656,7 @@ impl EngineCore {
     /// started on the new one.
     pub fn reset_flows(&mut self) {
         self.shared = Arc::new(Shared::new(self.links.clone()));
+        self.note_steam();
         // No router, nothing captured; the next start calls `filters_applied`.
         self.captured.clear();
         self.active_lan = None;
@@ -730,7 +743,7 @@ const HEALTHY_FOR: Duration = Duration::from_secs(60);
 const MAX_QUICK_TRIPS: u32 = 3;
 
 const TRIPPED_TOO_OFTEN_TEXT: &str = "Routing stopped after repeated internal errors and will not restart on its \
-     own. Restart Wirefork to try again. Details in wirefork.log.";
+     own. Restart LanControl to try again. Details in lancontrol.log.";
 
 /// Quick trips in a row after a router that ran `ran_for` failed open.
 fn count_trip(quick_trips: u32, ran_for: Duration) -> u32 {
@@ -1870,7 +1883,7 @@ mod tests {
         assert_eq!(n, MAX_QUICK_TRIPS, "three quick trips block restarts");
         assert_eq!(count_trip(n, HEALTHY_FOR), 1, "a router that ran a while starts the count over");
         assert_eq!(count_trip(0, Duration::ZERO), 1);
-        assert!(TRIPPED_TOO_OFTEN_TEXT.contains("Restart Wirefork"));
+        assert!(TRIPPED_TOO_OFTEN_TEXT.contains("Restart LanControl"));
     }
 
     #[test]
@@ -2172,7 +2185,7 @@ mod tests {
     fn fail_open_text_is_the_promised_one() {
         assert_eq!(
             FAIL_OPEN_TEXT,
-            "Routing stopped after an internal error; your connections are back to normal. Details in wirefork.log."
+            "Routing stopped after an internal error; your connections are back to normal. Details in lancontrol.log."
         );
     }
 

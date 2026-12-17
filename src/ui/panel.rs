@@ -6,6 +6,7 @@ use crate::config::{Config, Rule};
 use crate::links::Link;
 use crate::ui::address::Addresses;
 use crate::ui::editor::{Choice, EditorStep, RuleEditor};
+use crate::ui::frame;
 use crate::ui::icons::{Glyph, IconCache, glyph_for, paint_glyph};
 use crate::ui::model::{self, LinkState, MISSING};
 use crate::ui::theme::{self, Palette};
@@ -183,6 +184,8 @@ pub(super) fn editor_panel(
         // Its own ids in each step: a press in one is no click in the other.
         ui.push_id(step, |ui| footer(ui, foot, panel, step, enter, &look)).inner
     });
+    // The dimmed window is still a window that can be moved.
+    frame::drag_window(&shown.backdrop_response);
     shown.inner
 }
 
@@ -549,7 +552,7 @@ fn connection_content(ui: &mut Ui, panel: &mut EditorPanel, icons: &mut IconCach
         let why = "In Anti-cheat mode a rule moves downloads and web traffic only. Games and calls use your main connection.";
         note(ui, why, p.accent, p);
     } else if panel.editor.strict_anticheat {
-        let why = "This game's anti-cheat may not accept Wirefork's network driver. \
+        let why = "This game's anti-cheat may not accept LanControl's network driver. \
                    Before you play it, turn on Anti-cheat mode and restart your PC.";
         note(ui, why, p.warn, p);
     }

@@ -5,6 +5,7 @@ mod anticheat;
 pub mod app;
 pub mod background;
 mod cards;
+mod frame;
 pub mod editor;
 #[cfg(test)]
 mod harness;

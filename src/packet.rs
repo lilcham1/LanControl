@@ -121,6 +121,25 @@ fn tuple(pkt: &[u8], outbound: bool) -> Option<FiveTuple> {
     Some(FiveTuple { proto: p.proto, local, remote })
 }
 
+/// Where a UDP packet's payload is in `pkt`.
+pub fn udp_payload(pkt: &[u8]) -> Option<std::ops::Range<usize>> {
+    let p = parse(pkt).ok()?;
+    let start = p.l4 + 8;
+    (p.proto == Proto::Udp && start <= p.end).then_some(start..p.end)
+}
+
+/// Makes a UDP packet's payload `payload` bytes long, which must not be more
+/// than it was. Returns the packet's new length; the checksums are not updated.
+pub fn shorten_udp(pkt: &mut [u8], payload: usize) -> usize {
+    let Ok(p) = parse(pkt) else { return pkt.len() };
+    let udp = 8 + payload;
+    let end = p.l4 + udp;
+    pkt[p.l4 + 4..p.l4 + 6].copy_from_slice(&(udp as u16).to_be_bytes());
+    let (at, len) = if p.v6 { (4, udp) } else { (2, end) };
+    pkt[at..at + 2].copy_from_slice(&(len as u16).to_be_bytes());
+    end
+}
+
 /// Tuple of an outgoing packet: local = source, remote = destination.
 pub fn outbound_tuple(pkt: &[u8]) -> Option<FiveTuple> {
     tuple(pkt, true)

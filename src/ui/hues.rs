@@ -7,7 +7,7 @@ use crate::ui::theme::{self, FIRST_HUES, HUE_COUNT};
 use eframe::egui::Color32;
 
 /// Hands out the connection colours: a connection keeps the one it got for as
-/// long as Wirefork runs, and no two on screen share one while there are no
+/// long as LanControl runs, and no two on screen share one while there are no
 /// more than [`HUE_COUNT`].
 ///
 /// It stores places in the palette, not colours, so a connection keeps its

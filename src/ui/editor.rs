@@ -32,7 +32,7 @@ pub struct RuleEditor {
     name: Option<String>,
     folder: Option<PathBuf>,
     paused: bool,
-    /// The app picked has an anti-cheat that may object to Wirefork.
+    /// The app picked has an anti-cheat that may object to LanControl.
     pub strict_anticheat: bool,
     pub search: String,
     /// In click order. All of these are part of the rule.

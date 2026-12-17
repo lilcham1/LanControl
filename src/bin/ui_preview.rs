@@ -1,4 +1,4 @@
-//! Draws Wirefork's window from made-up data, to look at the UI without
+//! Draws LanControl's window from made-up data, to look at the UI without
 //! routing anything: no engine, no WinDivert, no tray icon, no admin rights,
 //! and it reads and writes no settings.
 //!
@@ -8,7 +8,7 @@
 //!            [--editor | --edit N] [--search TEXT] [--program NAME] [--pick N]...
 //!            [--size 760x520] [--renderer glow|wgpu|no-glow]
 //!            [--screenshot out.png]
-//! ui_preview --icon wirefork.ico
+//! ui_preview --icon lancontrol.ico
 //! ```
 //!
 //! `--many` adds adapters, some with long names, down or without internet.
@@ -33,24 +33,25 @@
 //! way out of that.
 //!
 //! `--icon` opens no window: it writes the program's icon, which build.rs puts
-//! into wirefork.exe, from the logo in `src/ui/logo.rs`.
+//! into lancontrol.exe, from the logo in `src/ui/logo.rs`.
 
 use eframe::egui_glow::HardwareAcceleration;
 use eframe::{Renderer, egui};
-use wirefork::apps::{App, Kind};
-use wirefork::config::{Config, Rule, Target};
-use wirefork::engine::RoutingState;
-use wirefork::links::{Link, LinkId, LinkKind, Throughput};
-use wirefork::procs::RunningProgram;
-use wirefork::ui::hues::LinkHues;
-use wirefork::ui::icons::{Glyph, IconCache, paint_glyph};
-use wirefork::ui::logo;
-use wirefork::ui::model::{self, Severity, SpeedHistory, Status};
-use wirefork::ui::notices::Notices;
-use wirefork::ui::start;
-use wirefork::ui::phone::PhoneDraft;
-use wirefork::ui::views::{self, UiAction, ViewState, WindowState};
-use wirefork::ui::theme;
+use lancontrol::apps::{App, Kind};
+use lancontrol::config::{Config, Rule, Target};
+use lancontrol::engine::RoutingState;
+use lancontrol::links::{Link, LinkId, LinkKind, Throughput};
+use lancontrol::procs::RunningProgram;
+use lancontrol::winupdate;
+use lancontrol::ui::hues::LinkHues;
+use lancontrol::ui::icons::{Glyph, IconCache, paint_glyph};
+use lancontrol::ui::logo;
+use lancontrol::ui::model::{self, Severity, SpeedHistory, Status};
+use lancontrol::ui::notices::Notices;
+use lancontrol::ui::start;
+use lancontrol::ui::phone::PhoneDraft;
+use lancontrol::ui::views::{self, UiAction, ViewState, WindowState};
+use lancontrol::ui::theme;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -288,6 +289,7 @@ fn programs() -> Vec<App> {
         game("Half-Life", "cleanmgr"),
         app("Discord", Kind::App, "magnify", Some(r"C:\Users\me\AppData\Local\Discord")),
         App { running: true, ..app("Steam", Kind::App, "narrator", None) },
+        App { program: winupdate::program().unwrap_or_default(), ..app(winupdate::NAME, Kind::App, "", None) },
     ];
     out.extend(running_programs().into_iter().map(App::from));
     out
@@ -311,10 +313,10 @@ fn notices() -> Notices {
     n.push("iPhone back, steam.exe using it again".into(), Severity::Info);
     n.push("iPhone back, steam.exe using it again".into(), Severity::Info);
     n.push(
-        "Wirefork starts elevated from a folder that other programs can change. Move it to Program Files.".into(),
+        "LanControl starts elevated from a folder that other programs can change. Move it to Program Files.".into(),
         Severity::Warning,
     );
-    n.push(wirefork::engine::FAIL_OPEN_TEXT.into(), Severity::Error);
+    n.push(lancontrol::engine::FAIL_OPEN_TEXT.into(), Severity::Error);
     n
 }
 
@@ -632,8 +634,9 @@ fn main() -> ExitCode {
     }
     let zoom = args.zoom.unwrap_or(1.0);
     let window = egui::ViewportBuilder::default()
-        .with_title("Wirefork (preview)")
+        .with_title("LanControl (preview)")
         .with_icon(logo::window_icon())
+        .with_decorations(false)
         .with_inner_size(args.size.unwrap_or(views::WINDOW_SIZE).map(|n| n * zoom))
         .with_min_inner_size(views::WINDOW_MIN_SIZE)
         // A screenshot run leaves the keyboard focus where it is.
@@ -650,7 +653,7 @@ fn main() -> ExitCode {
             options.glow_options.hardware_acceleration = HardwareAcceleration::Off;
         }
     };
-    let run = start::run_with(renderers, &spoil, "Wirefork preview", window, |cc| {
+    let run = start::run_with(renderers, &spoil, "LanControl preview", window, |cc| {
         println!("drawing with {}", if cc.gl.is_some() { "glow" } else { "wgpu" });
         cc.egui_ctx.set_zoom_factor(zoom);
         theme::apply(&cc.egui_ctx, true);

@@ -7,6 +7,7 @@
 use crate::autostart::windows_dir;
 use crate::com::Com;
 use crate::procs::{RunningProgram, normalize_path};
+use crate::winupdate;
 use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::os::windows::ffi::OsStringExt;
@@ -44,7 +45,7 @@ pub struct App {
     pub folder: Option<PathBuf>,
     pub kind: Kind,
     pub running: bool,
-    /// It has an anti-cheat that may object to Wirefork's driver.
+    /// It has an anti-cheat that may object to LanControl's driver.
     pub strict_anticheat: bool,
 }
 
@@ -110,7 +111,14 @@ pub fn installed() -> Vec<App> {
     games.extend(ubisoft_games());
     let menus = [FOLDERID_CommonPrograms, FOLDERID_Programs];
     let shortcuts = menus.iter().filter_map(known_folder).flat_map(|d| shortcuts(&d)).collect();
-    combine(games, start_menu_apps(shortcuts), &shared_folders())
+    let mut out = combine(games, start_menu_apps(shortcuts), &shared_folders());
+    out.extend(windows_update());
+    out
+}
+
+fn windows_update() -> Option<App> {
+    let (name, program) = (winupdate::NAME.into(), winupdate::program()?);
+    Some(App { name, program, folder: None, kind: Kind::App, running: false, strict_anticheat: false })
 }
 
 /// All as one list: each program once, and no folder that a rule must not

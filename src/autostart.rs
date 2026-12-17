@@ -14,7 +14,7 @@ use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
 use windows::core::{GUID, HSTRING};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const TASK_NAME: &str = "Wirefork";
+const TASK_NAME: &str = "LanControl";
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
@@ -118,7 +118,7 @@ pub fn set_enabled(on: bool) -> io::Result<()> {
 
 /// The task file's ACL: SYSTEM and Administrators may change it, the user
 /// may only read it, and the owner-rights entry takes away an owner's
-/// implicit right to change the ACL. Wirefork runs elevated, so it and the
+/// implicit right to change the ACL. LanControl runs elevated, so it and the
 /// `schtasks` it starts are Administrators; a non-elevated process of the
 /// same user is not, and cannot swap the task's command between the write
 /// and `schtasks` (review M9).
@@ -156,7 +156,7 @@ fn write_task_file(dir: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     let sd = ProtectedSd::for_user(TASK_FILE_SDDL).ok_or_else(|| io::Error::other("cannot build the task file's ACL"))?;
     let sa = sd.attributes();
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let path = dir.join(format!("wirefork-task-{}-{nonce:x}.xml", std::process::id()));
+    let path = dir.join(format!("lancontrol-task-{}-{nonce:x}.xml", std::process::id()));
     // SAFETY: valid path string and security attributes (alive across the
     // call); the handle is owned by the File below and closed once.
     let h = unsafe {
@@ -182,7 +182,7 @@ fn write_task_file(dir: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// A warning for the user if the logon task would start Wirefork from a
+/// A warning for the user if the logon task would start LanControl from a
 /// folder where non-elevated programs can replace it (and so run their own
 /// code elevated at the next logon): anywhere outside Program Files. `None`
 /// if the location is safe. The folders come from Windows, not from
@@ -211,8 +211,8 @@ fn location_warning_in(exe: &Path, safe_roots: &[PathBuf]) -> Option<String> {
     }
     let dir = exe.parent().unwrap_or(exe).display();
     Some(format!(
-        "Wirefork will start elevated at logon from {dir}. Other programs can change files there, so move \
-         Wirefork to a folder under Program Files and turn this option on again from there."
+        "LanControl will start elevated at logon from {dir}. Other programs can change files there, so move \
+         LanControl to a folder under Program Files and turn this option on again from there."
     ))
 }
 
@@ -228,8 +228,8 @@ mod tests {
 
     #[test]
     fn xml_has_required_settings_and_escaped_path() {
-        let x = task_xml(Path::new(r"C:\Tom & Jerry\wirefork.exe"), r"PC\me");
-        assert!(x.contains(r"<Command>C:\Tom &amp; Jerry\wirefork.exe</Command>"));
+        let x = task_xml(Path::new(r"C:\Tom & Jerry\lancontrol.exe"), r"PC\me");
+        assert!(x.contains(r"<Command>C:\Tom &amp; Jerry\lancontrol.exe</Command>"));
         assert!(x.contains("<Arguments>--minimized</Arguments>"));
         assert!(x.contains("<LogonTrigger>"));
         assert!(x.contains("<UserId>PC\\me</UserId>"));
@@ -242,8 +242,8 @@ mod tests {
     }
 
     #[test]
-    fn the_task_starts_wirefork_at_normal_priority() {
-        let x = task_xml(Path::new(r"C:\s\wirefork.exe"), "me");
+    fn the_task_starts_lancontrol_at_normal_priority() {
+        let x = task_xml(Path::new(r"C:\s\lancontrol.exe"), "me");
         let p = x.split_once("<Priority>").and_then(|(_, r)| r.split_once("</Priority>")).unwrap().0;
         assert!((4..=6).contains(&p.parse::<u32>().unwrap()), "4 to 6 are the normal class: {p}");
         let (settings, rest) = (x.find("<Settings>").unwrap(), x.find("</Settings>").unwrap());
@@ -295,22 +295,22 @@ mod tests {
     #[test]
     fn autostart_from_a_user_writable_folder_is_warned_about() {
         let roots = [PathBuf::from(r"C:\Program Files"), PathBuf::from(r"C:\Program Files (x86)"), PathBuf::new()];
-        assert_eq!(location_warning_in(Path::new(r"C:\Program Files\Wirefork\wirefork.exe"), &roots), None);
-        assert_eq!(location_warning_in(Path::new(r"c:\program files\Wirefork\wirefork.exe"), &roots), None);
-        let w = location_warning_in(Path::new(r"C:\Users\me\Downloads\wirefork.exe"), &roots).unwrap();
+        assert_eq!(location_warning_in(Path::new(r"C:\Program Files\LanControl\lancontrol.exe"), &roots), None);
+        assert_eq!(location_warning_in(Path::new(r"c:\program files\LanControl\lancontrol.exe"), &roots), None);
+        let w = location_warning_in(Path::new(r"C:\Users\me\Downloads\lancontrol.exe"), &roots).unwrap();
         assert!(w.contains(r"C:\Users\me\Downloads") && w.contains("Program Files"), "{w}");
         // The real folders, from Windows.
         let pf = known_folder(&FOLDERID_ProgramFiles).unwrap();
         assert!(pf.is_dir());
-        assert_eq!(location_warning(&pf.join(r"Wirefork\wirefork.exe")), None);
-        assert!(location_warning(&known_dir(GetSystemWindowsDirectoryW).unwrap().join(r"Temp\wirefork.exe")).is_some());
+        assert_eq!(location_warning(&pf.join(r"LanControl\lancontrol.exe")), None);
+        assert!(location_warning(&known_dir(GetSystemWindowsDirectoryW).unwrap().join(r"Temp\lancontrol.exe")).is_some());
         // A sibling folder that only starts with the same text is not inside.
-        assert!(location_warning_in(Path::new(r"C:\Program Files Evil\wirefork.exe"), &roots).is_some());
+        assert!(location_warning_in(Path::new(r"C:\Program Files Evil\lancontrol.exe"), &roots).is_some());
     }
 
     #[test]
     fn create_args_use_xml() {
         let a = create_args(Path::new(r"C:\t\x.xml"));
-        assert_eq!(a.join(" "), r"/Create /TN Wirefork /XML C:\t\x.xml /F");
+        assert_eq!(a.join(" "), r"/Create /TN LanControl /XML C:\t\x.xml /F");
     }
 }

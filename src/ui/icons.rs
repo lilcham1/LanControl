@@ -4,6 +4,7 @@
 use crate::com::Com;
 use crate::links::LinkKind;
 use crate::procs::normalize_path;
+use crate::winupdate;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui::{self, Color32, Painter, Pos2, Rect, Shape, Stroke, TextureHandle, Vec2, pos2, vec2};
 use std::collections::HashMap;
@@ -84,6 +85,8 @@ fn shell_hicon(exe: &Path, which: SHGFI_FLAGS) -> Option<HICON> {
 /// This reads the disk and may wait on a slow or lost drive. On the UI
 /// thread use [`IconCache`].
 fn shell_icon(exe: &Path, size: u32) -> Option<Rgba> {
+    let update = if winupdate::is_program(exe) { winupdate::icon_file() } else { None };
+    let exe = update.as_deref().unwrap_or(exe);
     let _com = Com::init();
     let icon = shell_hicon(exe, if size <= 16 { SHGFI_SMALLICON } else { SHGFI_LARGEICON })?;
     let mut ii = ICONINFO::default();

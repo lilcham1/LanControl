@@ -116,7 +116,7 @@ impl Notices {
     /// repaint then; `None` if nothing is waiting to go.
     ///
     /// Only time with a visible window counts, from the first tick that sees
-    /// the notice. So a message that arrives while Wirefork is in the tray
+    /// the notice. So a message that arrives while LanControl is in the tray
     /// still has its full time when the window opens. Call this every frame,
     /// after the frame's messages were pushed and after the window was shown
     /// or hidden: the time since the last tick counts if the window was

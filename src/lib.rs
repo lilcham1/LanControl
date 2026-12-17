@@ -1,4 +1,4 @@
-//! Wirefork: routes each program's connections out a chosen network adapter.
+//! LanControl: routes each program's connections out a chosen network adapter.
 //!
 //! Modules are added by later tasks.
 
@@ -24,5 +24,6 @@ pub mod procs;
 pub mod single_instance;
 pub mod ui;
 pub mod usage;
+pub mod winupdate;
 #[cfg(test)]
 pub mod testutil;

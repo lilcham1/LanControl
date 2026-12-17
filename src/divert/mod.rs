@@ -9,7 +9,8 @@
 //!   releases packets whose route arrived or whose 15 ms ran out. Sleeps on a
 //!   condvar when the queue is empty.
 //! - `divert-in`: batch-receives inbound packets to non-default links'
-//!   addresses and maps replies of redirected flows back.
+//!   addresses and maps replies of redirected flows back. Also sees the DNS
+//!   answers about Steam's cache ([`dns`]).
 //!
 //! # Lock order (the only one; every path follows it)
 //!
@@ -63,7 +64,7 @@
 //! ends without a requested stop (an error, an unexpected end of data, or a
 //! panic), or a stop/swap times out, the router trips: every NETWORK handle
 //! is shut down at once (the driver stops diverting, traffic flows as if
-//! Wirefork were not running), then a `divert-failopen` thread stops the
+//! LanControl were not running), then a `divert-failopen` thread stops the
 //! workers with deadlines. A tripped router never reopens handles;
 //! [`Router::failure`] reports why.
 //!
@@ -79,6 +80,7 @@
 //! line. The watchdog keeps running until a router drop has stopped the
 //! workers.
 
+pub mod dns;
 pub mod logic;
 pub mod socket;
 #[cfg(feature = "stall-test")]
@@ -108,11 +110,13 @@ use windows::Win32::System::Threading::{THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST
 pub struct Shared {
     pub flows: Mutex<FlowTable>,
     pub links: RwLock<Vec<Link>>,
+    /// A rule sends Steam out another link than the default: see [`dns`].
+    pub steam_leaves_default: AtomicBool,
 }
 
 impl Shared {
     pub fn new(links: Vec<Link>) -> Shared {
-        Shared { flows: Mutex::new(FlowTable::new()), links: RwLock::new(links) }
+        Shared { flows: Mutex::new(FlowTable::new()), links: RwLock::new(links), steam_leaves_default: AtomicBool::new(false) }
     }
 
     fn flows(&self) -> MutexGuard<'_, FlowTable> {
@@ -140,7 +144,7 @@ pub enum DivertError {
 
 /// The app loads WinDivert.dll only when it is used (see build.rs), and would
 /// end there if that failed; so it is loaded here first. Only from the folder
-/// Wirefork is in.
+/// LanControl is in.
 fn load_library() -> io::Result<()> {
     use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LoadLibraryExW};
     // SAFETY: a static string. The library is never unloaded.
@@ -484,6 +488,8 @@ struct Stats {
     in_rewritten: AtomicU64,
     /// Replies of redirected flows dropped because they could not be restored.
     in_dropped: AtomicU64,
+    /// DNS answers changed by [`dns::hide_provider_cache`].
+    cache_hidden: AtomicU64,
 }
 
 /// Router counters since the previous [`Router::take_stats`].
@@ -507,6 +513,7 @@ pub struct StatsSnapshot {
     pub in_pkts: u64,
     pub in_rewritten: u64,
     pub in_dropped: u64,
+    pub cache_hidden: u64,
     pub in_max_len: u64,
     pub in_max_queued_us: u64,
     pub in_split_lost: u64,
@@ -520,7 +527,7 @@ impl fmt::Display for StatsSnapshot {
             f,
             "out: pkts={} batches={} max_batch={} max_len={} max_queued={}us passed={} rewritten={} \
              held={} released={} timed_out={} max_held={} dropped={} split_lost={} send_err={} batch_err={} | \
-             in: pkts={} rewritten={} dropped={} max_len={} max_queued={}us split_lost={} send_err={} batch_err={}",
+             in: pkts={} rewritten={} dropped={} cache_hidden={} max_len={} max_queued={}us split_lost={} send_err={} batch_err={}",
             self.out_pkts,
             self.out_batches,
             self.out_max_batch,
@@ -539,6 +546,7 @@ impl fmt::Display for StatsSnapshot {
             self.in_pkts,
             self.in_rewritten,
             self.in_dropped,
+            self.cache_hidden,
             self.in_max_len,
             self.in_max_queued_us,
             self.in_split_lost,
@@ -573,6 +581,7 @@ impl Stats {
             in_pkts: take(&self.inb.pkts),
             in_rewritten: take(&self.in_rewritten),
             in_dropped: take(&self.in_dropped),
+            cache_hidden: take(&self.cache_hidden),
             in_max_len: take(&self.inb.max_len),
             in_max_queued_us: take(&self.inb.max_queued_us),
             in_split_lost: take(&self.inb.split_lost),
@@ -1185,7 +1194,7 @@ fn build_filters(links: &[Link]) -> Filters {
         outbound: (!src.is_empty()).then(|| {
             format!("outbound and !loopback and (tcp or udp) and ({}){}", src.join(" or "), bypass_clauses(links))
         }),
-        inbound: Some(format!("inbound and (tcp or udp) and ({})", dst.join(" or "))),
+        inbound: Some(format!("inbound and (((tcp or udp) and ({})) or ({}))", dst.join(" or "), dns::FILTER)),
         default_if: default.if_index,
     }
 }
@@ -1714,6 +1723,15 @@ fn start_inbound(filter: &str, ctx: &Ctx) -> Result<Worker, DivertError> {
             &c.stats.inb,
             &prog,
             |pkt, addr, now| {
+                if c.shared.steam_leaves_default.load(Ordering::Relaxed)
+                    && let Some(len) = dns::hide_provider_cache(pkt, &c.shared.links())
+                {
+                    let mut addr = *addr;
+                    calc_checksums(&mut pkt[..len], &mut addr);
+                    out.borrow_mut().push(&mut pkt[..len], &addr, Action::Pass, &c.memo);
+                    add(&c.stats.cache_hidden, 1);
+                    return;
+                }
                 let a = on_inbound(&mut c.shared.flows(), pkt, now);
                 match a {
                     Action::Pass => {}
@@ -2084,6 +2102,10 @@ mod tests {
         assert_eq!(e.for_user(), e.to_string());
     }
 
+    fn inbound(addrs: &str) -> String {
+        format!("inbound and (((tcp or udp) and ({addrs})) or ({}))", dns::FILTER)
+    }
+
     fn link(id: &str, if_index: u32, v4: Option<&str>, v6: Option<&str>, is_default: bool) -> Link {
         Link {
             id: LinkId(id.into()),
@@ -2117,7 +2139,7 @@ mod tests {
         );
         assert_eq!(
             f.inbound.as_deref(),
-            Some("inbound and (tcp or udp) and (ip.DstAddr == 172.20.10.2 or ip.DstAddr == 10.0.0.5 or ipv6.DstAddr == 2001:db8:1::5)")
+            Some(&*inbound("ip.DstAddr == 172.20.10.2 or ip.DstAddr == 10.0.0.5 or ipv6.DstAddr == 2001:db8:1::5"))
         );
         assert_eq!(f.default_if, 7);
     }
@@ -2140,8 +2162,8 @@ mod tests {
         assert_eq!(
             f.inbound.as_deref(),
             Some(
-                "inbound and (tcp or udp) and (ip.DstAddr == 172.20.10.2 or ipv6.DstAddr == 2a00:1::cccc or \
-                 ipv6.DstAddr == 2a00:1::2)"
+                &*inbound("ip.DstAddr == 172.20.10.2 or ipv6.DstAddr == 2a00:1::cccc or \
+                 ipv6.DstAddr == 2a00:1::2")
             )
         );
     }

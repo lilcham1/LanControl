@@ -262,12 +262,12 @@ fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
 }
 
-/// `%APPDATA%\Wirefork\config.toml`
+/// `%APPDATA%\LanControl\config.toml`
 pub fn default_path() -> PathBuf {
     app_dir().join("config.toml")
 }
 
-/// `%APPDATA%\Wirefork`. If `APPDATA` is unset or not absolute (review #5:
+/// `%APPDATA%\LanControl`. If `APPDATA` is unset or not absolute (review #5:
 /// a relative path would land wherever the process was started), the
 /// Roaming known folder, then `%USERPROFILE%\AppData\Roaming`, then the
 /// exe's own folder.
@@ -290,7 +290,7 @@ fn pick_app_dir(
         .or_else(|| profile.map(|p| PathBuf::from(p).join("AppData").join("Roaming")).and_then(abs))
         .or(exe_dir)
         .unwrap_or_default();
-    base.join("Wirefork")
+    base.join("LanControl")
 }
 
 /// The user's Roaming AppData folder from the shell.
@@ -315,20 +315,20 @@ mod tests {
     #[test]
     fn app_dir_never_falls_back_to_a_relative_path() {
         // Review #5.
-        let exe = Some(PathBuf::from(r"C:\Apps\Wirefork"));
+        let exe = Some(PathBuf::from(r"C:\Apps\LanControl"));
         let os = |s: &str| Some(std::ffi::OsString::from(s));
         assert_eq!(
             pick_app_dir(os(r"C:\Users\a\AppData\Roaming"), || None, None, exe.clone()),
-            PathBuf::from(r"C:\Users\a\AppData\Roaming\Wirefork")
+            PathBuf::from(r"C:\Users\a\AppData\Roaming\LanControl")
         );
         let known = || Some(PathBuf::from(r"D:\Roam"));
-        assert_eq!(pick_app_dir(None, known, None, exe.clone()), PathBuf::from(r"D:\Roam\Wirefork"));
-        assert_eq!(pick_app_dir(os("relative"), known, None, exe.clone()), PathBuf::from(r"D:\Roam\Wirefork"));
+        assert_eq!(pick_app_dir(None, known, None, exe.clone()), PathBuf::from(r"D:\Roam\LanControl"));
+        assert_eq!(pick_app_dir(os("relative"), known, None, exe.clone()), PathBuf::from(r"D:\Roam\LanControl"));
         assert_eq!(
             pick_app_dir(None, || None, os(r"C:\Users\b"), exe.clone()),
-            PathBuf::from(r"C:\Users\b\AppData\Roaming\Wirefork")
+            PathBuf::from(r"C:\Users\b\AppData\Roaming\LanControl")
         );
-        assert_eq!(pick_app_dir(None, || None, None, exe), PathBuf::from(r"C:\Apps\Wirefork\Wirefork"));
+        assert_eq!(pick_app_dir(None, || None, None, exe), PathBuf::from(r"C:\Apps\LanControl\LanControl"));
         assert!(roaming_known_folder().is_some_and(|p| p.is_absolute()));
         assert!(app_dir().is_absolute());
     }

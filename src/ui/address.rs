@@ -131,7 +131,7 @@ mod tests {
         for text in [
             "",
             "iPhone back, steam.exe using it again",
-            "Wirefork 0.1.0 at 12:30:45 (os error 5)",
+            "LanControl 0.1.0 at 12:30:45 (os error 5)",
             r"Not saved: C:\Users\a\config.toml.bad-2026.1",
             "std::fs::read: é… 3.5 MB",
         ] {

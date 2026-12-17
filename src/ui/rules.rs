@@ -391,7 +391,7 @@ fn paused_text(program: &str) -> String {
 
 /// What happens to a rule's program after a failure, whatever the rule says.
 fn not_routing(program: &str) -> String {
-    format!("Wirefork is not routing now, so {program} uses Windows' default connection.")
+    format!("LanControl is not routing now, so {program} uses Windows' default connection.")
 }
 
 #[cfg(test)]
@@ -666,7 +666,7 @@ mod tests {
     fn every_control_on_the_page_scrolls_into_view_with_the_focus() {
         let links = (1..=8).map(|n| link(n, &format!("Adapter {n}"), n < 7)).collect();
         let mut h = Harness::new(WINDOW_MIN_SIZE, links, two_rules());
-        let top = h.places("Wirefork")[0].bottom();
+        let top = h.places("LanControl")[0].bottom();
         let fold = h.places("Start with Windows")[0].top();
         let eye = "Show IP addresses";
         for (key, start, want) in [(Key::Tab, eye, ["Other adapters (2)", ADD]), (Key::ArrowUp, REMOVE_TWO, [ADD, eye])] {
@@ -725,7 +725,7 @@ mod tests {
 
     /// Nothing is routed then, whatever the rule says.
     #[test]
-    fn no_hover_promises_routing_while_wirefork_is_not_routing() {
+    fn no_hover_promises_routing_while_lancontrol_is_not_routing() {
         let links = vec![link(1, "Ethernet", true), link(2, "Wi-Fi", false)];
         let mut h = Harness::new([760.0, 900.0], links, vec![rule("a.exe", combined([1, 2, 9]))]);
         let spread = h.node("Combined");
@@ -734,7 +734,7 @@ mod tests {
         for label in ["Wi-Fi, not connected", "Missing connection", "Combined"] {
             let at = h.node(label);
             let tip = h.tooltip(at).concat();
-            assert!(tip.contains("Wirefork is not routing now, so a.exe uses Windows' default connection."), "{label}: {tip}");
+            assert!(tip.contains("LanControl is not routing now, so a.exe uses Windows' default connection."), "{label}: {tip}");
             assert!(!tip.contains("spread") && !tip.contains("other connections") && !tip.contains("Until"), "{label}: {tip}");
         }
         let at = h.node("Wi-Fi, not connected");

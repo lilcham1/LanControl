@@ -380,3 +380,11 @@ fn windows_tells_its_routes_and_connections() {
     assert_eq!(pc.program(mine.pid).unwrap().file_name(), std::env::current_exe().unwrap().file_name());
     assert!(pc.routes().unwrap().iter().any(|r| r.covers(ip("127.0.0.1"))));
 }
+
+#[test]
+fn a_server_in_the_providers_network_is_not_sought_over_the_phone() {
+    let mut t = test();
+    t.update(&config(None, vec![steam_to("phone")])).unwrap();
+    t.poll(&[conn(STEAM, "192.168.1.5", "10.1.2.3"), conn(STEAM, "192.168.1.5", SERVER)]);
+    assert_eq!(t.made(), [route(SERVER, 32, 2, PHONE_GW)]);
+}

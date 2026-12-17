@@ -1,7 +1,7 @@
 //! How much data went over the phone this month, and when to warn.
 //!
 //! Windows counts the bytes of each adapter from when it appears. The last
-//! count of a tethered phone is saved, so that what it used while Wirefork was
+//! count of a tethered phone is saved, so that what it used while LanControl was
 //! closed is added at the next start. For a phone's Wi-Fi hotspot that is not
 //! possible: the same adapter is also used at home.
 
@@ -147,7 +147,7 @@ impl Usage {
         self.warned = reached;
         let used = fmt_gb(self.used);
         Some(if reached == 100 {
-            format!("Phone data limit reached: {used} of {limit} GB used this month. Wirefork does not stop it.")
+            format!("Phone data limit reached: {used} of {limit} GB used this month. LanControl does not stop it.")
         } else {
             format!("Phone data: {used} of {limit} GB used this month")
         })
@@ -217,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn what_a_phone_used_while_wirefork_was_closed_counts() {
+    fn what_a_phone_used_while_lancontrol_was_closed_counts() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("usage.toml");
         assert_eq!(Usage::load(&path), Usage::default());
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(u.used(), 0);
         count(&mut u, &hotspot, 9100, DAY);
         assert_eq!(u.used(), 100);
-        // The count from before a restart of Wirefork is not known.
+        // The count from before a restart of LanControl is not known.
         let mut u: Usage = toml::from_str(&toml::to_string(&u).unwrap()).unwrap();
         count(&mut u, &hotspot, 99_000, DAY);
         assert_eq!(u.used(), 100);

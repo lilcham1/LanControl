@@ -1,4 +1,4 @@
-//! One Wirefork per machine.
+//! One LanControl per machine.
 //!
 //! Two routers on the same traffic would each divert every default-link
 //! packet (two user-space round trips), hold new flows twice, and in
@@ -7,7 +7,7 @@
 //!
 //! # The instance record
 //!
-//! A small named shared-memory section (`Global\Wirefork-instance`) holds
+//! A small named shared-memory section (`Global\LanControl-instance`) holds
 //! the running instance's PID and the low 32 bits of its creation time. It
 //! is in the `Global\` namespace: the router acts on the whole machine's
 //! traffic, so an instance in another logon session (fast user switching,
@@ -15,21 +15,21 @@
 //!
 //! Why a section and not a mutex: anyone may create a mutex in `Global\`,
 //! so any unprivileged program could squat a mutex name (with a deny-all
-//! DACL even) and keep Wirefork from ever starting. Creating a *section* in
-//! `Global\` needs `SeCreateGlobalPrivilege`, which the elevated Wirefork has
+//! DACL even) and keep LanControl from ever starting. Creating a *section* in
+//! `Global\` needs `SeCreateGlobalPrivilege`, which the elevated LanControl has
 //! and ordinary (non-elevated) processes do not.
 //!
 //! The section gets a protected DACL (SYSTEM and Administrators only;
-//! Wirefork always runs elevated), so no non-elevated program, not even one
+//! LanControl always runs elevated), so no non-elevated program, not even one
 //! of the same user, can open it and write itself in as the owner.
 //! It is still not trusted blindly:
 //! - A record naming a process that is gone (or a reused PID: the creation
 //!   time differs) is stale: this launch takes it over (compare-and-swap,
 //!   so of two racing launches only one wins).
 //! - A name we may not open (access denied) or that is not a section is not
-//!   Wirefork's (any program may create a mutex or event with that name):
+//!   LanControl's (any program may create a mutex or event with that name):
 //!   this launch looks at the running processes instead and, if none is
-//!   really Wirefork ([`is_earlier_wirefork`]: elevated, and the same exe or
+//!   really LanControl ([`is_earlier_lancontrol`]: elevated, and the same exe or
 //!   one with the WinDivert files next to it), starts without the guard
 //!   (logged). Never starting at all would be worse. Of two launches that do
 //!   this at once, the earlier one starts.
@@ -71,11 +71,11 @@ use windows::Win32::System::Threading::{
 use windows::core::{HSTRING, PWSTR};
 
 /// The machine-wide instance record.
-pub const RECORD_NAME: &str = r"Global\Wirefork-instance";
+pub const RECORD_NAME: &str = r"Global\LanControl-instance";
 /// The instance mutex of older builds.
-const OLD_MUTEX_NAME: &str = r"Global\Wirefork-single-instance";
+const OLD_MUTEX_NAME: &str = r"Global\LanControl-single-instance";
 /// The per-session "show your window" event of the running instance.
-pub const SHOW_EVENT_NAME: &str = r"Local\Wirefork-show-window";
+pub const SHOW_EVENT_NAME: &str = r"Local\LanControl-show-window";
 
 /// The record's ACL: SYSTEM and Administrators only. The owner-rights entry
 /// takes away the owner's implicit right to change the ACL, in case the
@@ -96,9 +96,9 @@ pub struct Guard {
 
 /// Result of [`acquire`].
 pub enum Instance {
-    /// This is the only Wirefork: go on, and keep the guard alive.
+    /// This is the only LanControl: go on, and keep the guard alive.
     First(Guard),
-    /// Another Wirefork is running. `shown`: it was asked to show its window.
+    /// Another LanControl is running. `shown`: it was asked to show its window.
     Running { shown: bool },
 }
 
@@ -106,7 +106,7 @@ pub enum Instance {
 pub fn acquire() -> Instance {
     let names =
         Names { record: RECORD_NAME, old_mutex: OLD_MUTEX_NAME, event: SHOW_EVENT_NAME, sddl: RECORD_SDDL };
-    acquire_with(&names, Owner::current(), &Owner::is_alive, &earlier_wirefork_running)
+    acquire_with(&names, Owner::current(), &Owner::is_alive, &earlier_lancontrol_running)
 }
 
 /// The kernel objects [`acquire_with`] uses (tests have private ones).
@@ -132,9 +132,9 @@ fn acquire_with(
     let record = match Record::open(names.record, names.sddl) {
         Ok(r) if r.claim(me, alive) => Some(r),
         Ok(_) => return Instance::Running { shown: signal_show(names.event) },
-        // Access denied, or another type of object: not Wirefork's (we could
+        // Access denied, or another type of object: not LanControl's (we could
         // open another user's elevated one). Or an unknown failure. None of
-        // them may keep Wirefork from starting.
+        // them may keep LanControl from starting.
         Err(e) => {
             log_warn!("single-instance record {} unavailable: {e}; checking the running processes", names.record);
             None
@@ -148,7 +148,7 @@ fn acquire_with(
         return Instance::Running { shown: signal_show(names.event) };
     }
     if record.is_none() {
-        log_warn!("no other Wirefork is running; starting without the instance record");
+        log_warn!("no other LanControl is running; starting without the instance record");
     }
     watch_show_event(names.event);
     Instance::First(Guard { _record: record, _old_mutex: old_mutex })
@@ -401,10 +401,10 @@ pub(crate) fn current_user_sid() -> Option<String> {
     }
 }
 
-/// Another real Wirefork that started before this one is running (any
+/// Another real LanControl that started before this one is running (any
 /// session). Only used when the record cannot settle it. Any doubt (a
-/// process that cannot be read) counts as no: Wirefork must be able to start.
-fn earlier_wirefork_running() -> bool {
+/// process that cannot be read) counts as no: LanControl must be able to start.
+fn earlier_lancontrol_running() -> bool {
     let Some(me) = process_info(std::process::id()) else { return false };
     let Some(my_name) = file_name_lower(&me.path) else { return false };
     // SAFETY: plain Win32 call.
@@ -414,25 +414,25 @@ fn earlier_wirefork_running() -> bool {
         .into_iter()
         .filter(|(_, n)| n.to_lowercase() == my_name || n.eq_ignore_ascii_case(EXE_NAME))
         .filter_map(|(pid, _)| process_info(pid))
-        .any(|p| is_earlier_wirefork(&p, &me, now, &|dir| dir.join("WinDivert.dll").is_file()))
+        .any(|p| is_earlier_lancontrol(&p, &me, now, &|dir| dir.join("WinDivert.dll").is_file()))
 }
 
-const EXE_NAME: &str = "wirefork.exe";
+const EXE_NAME: &str = "lancontrol.exe";
 
 fn file_name_lower(p: &Path) -> Option<String> {
     p.file_name().map(|n| n.to_string_lossy().to_lowercase())
 }
 
-/// Whether `p` is a running Wirefork that started before `me`. The file name
-/// proves nothing: any program can be called wirefork.exe. A real one
+/// Whether `p` is a running LanControl that started before `me`. The file name
+/// proves nothing: any program can be called lancontrol.exe. A real one
 /// - is elevated (it exits otherwise, and cannot route), which no ordinary
 ///   program can fake, and
 /// - is this same exe, or, in another folder, has the WinDivert files next to
-///   it (`has_driver(folder)`), without which Wirefork cannot run.
+///   it (`has_driver(folder)`), without which LanControl cannot run.
 ///
 /// Only earlier ones count, so two launches that see each other do not both
 /// exit. A start time in the future (the clock was set back) is earlier.
-fn is_earlier_wirefork(p: &ProcessInfo, me: &ProcessInfo, now: u64, has_driver: &dyn Fn(&Path) -> bool) -> bool {
+fn is_earlier_lancontrol(p: &ProcessInfo, me: &ProcessInfo, now: u64, has_driver: &dyn Fn(&Path) -> bool) -> bool {
     let earlier = (p.created, p.pid) < (me.created, me.pid) || p.created > now;
     let same_exe = normalize_path(&p.path) == normalize_path(&me.path);
     p.pid != me.pid && p.elevated && earlier && (same_exe || p.path.parent().is_some_and(has_driver))
@@ -491,7 +491,7 @@ mod tests {
 
     fn names(tag: &str) -> (String, String) {
         let pid = std::process::id();
-        (format!(r"Local\wirefork-test-{tag}-{pid}-record"), format!(r"Local\wirefork-test-{tag}-{pid}-show"))
+        (format!(r"Local\lancontrol-test-{tag}-{pid}-record"), format!(r"Local\lancontrol-test-{tag}-{pid}-show"))
     }
 
     /// [`RECORD_SDDL`] plus the (not elevated) test user.
@@ -604,9 +604,9 @@ mod tests {
             let _ = LocalFree(Some(HLOCAL(sd.0)));
             h
         };
-        // No other Wirefork: start (without the guard).
+        // No other LanControl: start (without the guard).
         assert!(matches!(launch(&m, &e, SECOND), Instance::First(Guard { _record: None, .. })));
-        // Another Wirefork process is running: this is its record (or it
+        // Another LanControl process is running: this is its record (or it
         // will handle the traffic anyway): do not start a second router.
         let other = acquire_test(&m, &format!("{e}-2"), SECOND, &|_| true, &|| true);
         assert!(matches!(other, Instance::Running { .. }));
@@ -638,7 +638,7 @@ mod tests {
         let held = Record::open(&m, TEST_SDDL).unwrap();
         assert!(matches!(acquire_test(&m, &e, FIRST, &|_| true, &|| true), Instance::Running { .. }));
         assert_eq!(held.word().load(Ordering::Acquire), 0, "the record is given back");
-        // The name alone, with no Wirefork running, blocks nothing.
+        // The name alone, with no LanControl running, blocks nothing.
         assert!(matches!(acquire_test(&m, &e, FIRST, &|_| true, &never), Instance::First(Guard { _record: Some(_), .. })));
     }
 
@@ -654,22 +654,22 @@ mod tests {
     }
 
     #[test]
-    fn only_a_real_wirefork_that_started_earlier_counts() {
-        // Reviews N1 and m3: a program merely called wirefork.exe does not.
+    fn only_a_real_lancontrol_that_started_earlier_counts() {
+        // Reviews N1 and m3: a program merely called lancontrol.exe does not.
         let proc = |pid, created, path: &str, elevated| ProcessInfo { pid, created, path: path.into(), elevated };
-        let exe = r"C:\Program Files\Wirefork\wirefork.exe";
+        let exe = r"C:\Program Files\LanControl\lancontrol.exe";
         let me = proc(10, 1000, exe, true);
         let driver = |dir: &Path| dir == Path::new(r"D:\old build");
-        let counts = |p: &ProcessInfo| is_earlier_wirefork(p, &me, 2000, &driver);
-        assert!(counts(&proc(5, 900, r"c:\program files\wirefork\WIREFORK.exe", true)), "the same exe");
-        assert!(counts(&proc(5, 900, r"D:\old build\wirefork.exe", true)), "another copy, with the driver files");
-        assert!(!counts(&proc(5, 900, r"C:\Audio\wirefork.exe", true)), "another program of that name");
-        assert!(!counts(&proc(5, 900, r"D:\old build\wirefork.exe", false)), "not elevated: a decoy");
+        let counts = |p: &ProcessInfo| is_earlier_lancontrol(p, &me, 2000, &driver);
+        assert!(counts(&proc(5, 900, r"c:\program files\lancontrol\LANCONTROL.exe", true)), "the same exe");
+        assert!(counts(&proc(5, 900, r"D:\old build\lancontrol.exe", true)), "another copy, with the driver files");
+        assert!(!counts(&proc(5, 900, r"C:\Audio\lancontrol.exe", true)), "another program of that name");
+        assert!(!counts(&proc(5, 900, r"D:\old build\lancontrol.exe", false)), "not elevated: a decoy");
         assert!(!counts(&proc(5, 900, exe, false)));
         assert!(!counts(&me), "never itself");
         // Two launches at once: exactly one of them gives way.
         let twin = proc(11, 1000, exe, true);
-        assert!(!counts(&twin) && is_earlier_wirefork(&me, &twin, 2000, &driver));
+        assert!(!counts(&twin) && is_earlier_lancontrol(&me, &twin, 2000, &driver));
         assert!(counts(&proc(5, 3000, exe, true)), "started before the clock was set back");
     }
 

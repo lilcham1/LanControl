@@ -1,5 +1,6 @@
 //! Process and path helpers.
 
+use crate::winupdate;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -35,15 +36,20 @@ pub fn normalize_path(p: &Path) -> String {
 }
 
 /// Full executable path of a process, or `None` (PID 0/4, access denied, gone).
+/// For the processes that do Windows Update's work it is [`winupdate::program`].
 pub fn exe_path(pid: u32) -> Option<PathBuf> {
     if pid == 0 || pid == 4 {
         return None;
     }
-    let handle = HandleGuard::open_query_limited(pid)?;
-    query_image_name(handle.0)
+    program_of(pid, winupdate::service_pids)
 }
 
-/// A running process, as far as telling a real Wirefork from a program that
+fn program_of(pid: u32, update_pids: impl FnOnce() -> Vec<u32>) -> Option<PathBuf> {
+    let handle = HandleGuard::open_query_limited(pid)?;
+    Some(winupdate::identify(pid, query_image_name(handle.0)?, update_pids))
+}
+
+/// A running process, as far as telling a real LanControl from a program that
 /// only has its name needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessInfo {
@@ -180,17 +186,21 @@ pub struct RunningProgram {
 pub fn running_programs() -> Vec<RunningProgram> {
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<RunningProgram> = Vec::new();
+    let update_pids = winupdate::service_pids();
     for pid in snapshot_pids() {
         if pid == 0 || pid == 4 {
             continue;
         }
-        let Some(path) = exe_path(pid) else { continue };
+        let Some(path) = program_of(pid, || update_pids.clone()) else { continue };
         if !seen.insert(normalize_path(&path)) {
             continue;
         }
-        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        let Some(mut name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
+        if winupdate::is_program(&path) {
+            name = winupdate::NAME.into();
+        }
         out.push(RunningProgram { path, name });
     }
     out.sort_by_key(|p| p.name.to_lowercase());

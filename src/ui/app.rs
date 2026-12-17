@@ -1,4 +1,4 @@
-//! The Wirefork window.
+//! The LanControl window.
 
 use crate::apps::{self, App};
 use crate::autostart;
@@ -26,12 +26,12 @@ const POLL: Duration = Duration::from_millis(250);
 /// How often the phone data used is saved.
 const SAVE_USAGE: Duration = Duration::from_secs(60);
 
-pub struct WireforkApp {
+pub struct LanControlApp {
     config: Config,
     /// What the engine has of `config`.
     sent_rules: SentRules,
     engine: Option<EngineHandle>,
-    /// The engine ended by itself, not because Wirefork quits.
+    /// The engine ended by itself, not because LanControl quits.
     engine_lost: bool,
     ui_rx: Receiver<UiEvent>,
     tray: Option<Tray>,
@@ -64,7 +64,7 @@ pub struct WireforkApp {
     config_needs_backup: bool,
 }
 
-impl WireforkApp {
+impl LanControlApp {
     pub fn new(
         ctx: &egui::Context,
         config: Config,
@@ -73,7 +73,7 @@ impl WireforkApp {
         initial_error: Option<String>,
         config_needs_backup: bool,
         start_hidden: bool,
-    ) -> WireforkApp {
+    ) -> LanControlApp {
         // A warning here means the config file could not be loaded: never
         // save over it without a user action (the reconcile below is not one).
         let config_had_problem = initial_error.is_some();
@@ -116,7 +116,7 @@ impl WireforkApp {
         let usage = Usage::load(&usage::default_path());
         let mut hues = LinkHues::default();
         hues.assign(&[], &config);
-        WireforkApp {
+        LanControlApp {
             routing: None,
             sent_rules: SentRules::new(&config),
             config,
@@ -241,7 +241,7 @@ impl WireforkApp {
                 // process::exit skips destructors: remove the tray icon now
                 // (no ghost icon) and write the exit line main() would have.
                 self.tray = None;
-                log_info!("=== wirefork exit: forced after the engine did not stop");
+                log_info!("=== lancontrol exit: forced after the engine did not stop");
                 std::process::exit(0);
             }
         }
@@ -301,7 +301,7 @@ impl WireforkApp {
     /// Saves the config, and tells the engine if the rules changed. Save errors
     /// become notices.
     /// A config file that failed to load is backed up first; while that
-    /// fails nothing is saved (the change still applies until Wirefork quits).
+    /// fails nothing is saved (the change still applies until LanControl quits).
     fn commit(&mut self) {
         self.hues.assign(&self.links, &self.config);
         let path = config::default_path();
@@ -317,7 +317,7 @@ impl WireforkApp {
                 Err(e) => {
                     let text = format!(
                         "Not saved: the old settings file {} could not be backed up ({e}). \
-                         Close any program using it; your change applies until Wirefork quits.",
+                         Close any program using it; your change applies until LanControl quits.",
                         path.display()
                     );
                     self.report(text, Severity::Error);
@@ -458,7 +458,7 @@ impl WireforkApp {
     }
 }
 
-/// Opens `%APPDATA%\Wirefork` in Explorer, started by its full path (this
+/// Opens `%APPDATA%\LanControl` in Explorer, started by its full path (this
 /// process is elevated: never whatever `explorer.exe` a search finds first).
 fn open_log_folder() -> std::io::Result<()> {
     let explorer = autostart::windows_dir()?.join("explorer.exe");
@@ -478,11 +478,11 @@ fn report(notices: &mut Notices, window_open: bool, text: String, severity: Seve
 fn toast(text: String) {
     // Showing a toast can block for a moment; keep it off the UI thread.
     std::thread::spawn(move || {
-        let _ = notify_rust::Notification::new().summary("Wirefork").body(&text).show();
+        let _ = notify_rust::Notification::new().summary("LanControl").body(&text).show();
     });
 }
 
-impl eframe::App for WireforkApp {
+impl eframe::App for LanControlApp {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
         self.window.filter_input(&self.config, &self.notices, input);
     }
