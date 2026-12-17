@@ -5,7 +5,8 @@ use crate::apps::App;
 use crate::config::{Config, Rule};
 use crate::links::{Link, LinkId, Throughput};
 use crate::ui::address::Addresses;
-use crate::ui::anticheat::{mode_card, mode_switch};
+use crate::ui::anticheat::mode_card;
+use crate::ui::settings::settings_button;
 use crate::ui::cards::connections;
 use crate::ui::frame;
 use crate::ui::hues::LinkHues;
@@ -15,11 +16,12 @@ use crate::ui::logo;
 use crate::ui::model::{RemoveQuestion, SpeedHistory, Status};
 use crate::ui::notices::{NoticeId, Notices, banner};
 use crate::ui::phone::{PhoneDraft, phone_data};
+use crate::update::Version;
 use crate::usage::AppUse;
 use crate::ui::panel::{EditorPanel, PanelAction, editor_panel};
 use crate::ui::rules::rules;
 use crate::ui::theme::{self, Palette};
-use crate::ui::widgets::{IconButton, icon_button, key_pressed, note_focus, primary_button, quiet_button, switch};
+use crate::ui::widgets::{icon_button, IconButton, key_pressed, note_focus, primary_button};
 use eframe::egui::{
     self, Align, CentralPanel, Color32, Frame, Key, Layout, Margin, Modifiers, Panel, RawInput, RichText,
     Role, ScrollArea, Sense, Ui, Vec2, WidgetInfo, pos2, vec2,
@@ -43,6 +45,8 @@ pub struct ViewState<'a> {
     /// A "Browse…" dialog is open, perhaps from a panel that was closed.
     pub file_dialog: bool,
     pub version: &'a str,
+    /// A newer version that is out.
+    pub newer: Option<Version>,
 }
 
 /// What the window itself remembers between frames. None of it is saved.
@@ -55,6 +59,8 @@ pub struct WindowState {
     pub confirm_delete: RemoveQuestion,
     /// The question whether to switch Anti-cheat mode is open.
     pub asks_mode: bool,
+    /// Open the settings menu at the next frame (for pictures of it).
+    pub open_settings: bool,
     /// The open settings for phone data.
     pub phone: Option<PhoneDraft>,
     /// The list of programs that used phone data is open.
@@ -76,7 +82,8 @@ pub(super) enum FocusOn {
     /// if there is no such rule.
     Edit(usize),
     Bin(usize),
-    ModeSwitch,
+    /// The gear.
+    Settings,
     ModeQuestion,
     PhoneButton,
     PhoneLimit,
@@ -170,6 +177,10 @@ pub enum UiAction {
     /// `used` in bytes, if the user corrected it.
     SetPhoneData { limit_gb: Option<u32>, start_day: u8, used: Option<u64> },
     OpenLogFolder,
+    /// Open the page where the latest version can be downloaded.
+    OpenDownload,
+    /// Whether to look for a newer version.
+    SetUpdateCheck(bool),
 }
 
 /// The window's default and smallest size.
@@ -203,8 +214,7 @@ pub fn main_window(ui: &mut Ui, s: &ViewState, icons: &mut IconCache, w: &mut Wi
         ui.disable();
     }
     let bar = |y| Frame::new().fill(p.panel).inner_margin(Margin::symmetric(theme::PAGE_MARGIN, y));
-    Panel::top("header").resizable(false).frame(bar(HEADER_MARGIN)).show(ui, |ui| header(ui, s, &p));
-    Panel::bottom("footer").resizable(false).frame(bar(7)).show(ui, |ui| footer(ui, s, w, &p, &mut out));
+    Panel::top("header").resizable(false).frame(bar(HEADER_MARGIN)).show(ui, |ui| header(ui, s, w, &p, &mut out));
     CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ui, |ui| {
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             Frame::new().inner_margin(Margin::same(theme::PAGE_MARGIN)).show(ui, |ui| {
@@ -249,7 +259,7 @@ pub(super) fn add_rule_button(ui: &mut Ui, focus: &mut Option<FocusOn>, p: &Pale
     }
 }
 
-fn header(ui: &mut Ui, s: &ViewState, p: &Palette) {
+fn header(ui: &mut Ui, s: &ViewState, w: &mut WindowState, p: &Palette, out: &mut Vec<UiAction>) {
     // First, so that what is in the header is above it.
     let bar = ui.max_rect().expand2(vec2(f32::from(theme::PAGE_MARGIN), f32::from(HEADER_MARGIN)));
     frame::title_bar(ui, bar.with_max_y(bar.top() + HEADER));
@@ -261,6 +271,7 @@ fn header(ui: &mut Ui, s: &ViewState, p: &Palette) {
         ui.label(RichText::new("LanControl").heading());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(frame::BUTTONS_WIDTH - f32::from(theme::PAGE_MARGIN) + 10.0);
+            settings_button(ui, s, w, p, out);
             status_pill(ui, s.status, p);
         });
     });
@@ -348,26 +359,6 @@ fn address_button(ui: &mut Ui, addresses: &mut Addresses, p: &Palette) {
     }
 }
 
-// ---- footer ----
-
-fn footer(ui: &mut Ui, s: &ViewState, w: &mut WindowState, p: &Palette, out: &mut Vec<UiAction>) {
-    ui.horizontal(|ui| {
-        let mut on = s.config.start_with_windows;
-        if switch(ui, &mut on, "Start with Windows", p).clicked() {
-            out.push(UiAction::SetAutostart(on));
-        }
-        ui.add_space(8.0);
-        mode_switch(ui, s, w, p);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(format!("v{}", s.version)).small().color(p.text_muted));
-            let hint = "Opens the folder with LanControl's log and settings";
-            if quiet_button(ui, "Open log folder", p).on_hover_text(hint).clicked() {
-                out.push(UiAction::OpenLogFolder);
-            }
-        });
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,8 +372,6 @@ mod tests {
     fn controls_report_their_actions() {
         let mut h = Harness::new(WINDOW_SIZE, vec![link(1, "Wi-Fi", true)], two_rules());
         assert_eq!(h.click("+  Add rule", 0), [UiAction::AddRule]);
-        assert_eq!(h.click("Start with Windows", 0), [UiAction::SetAutostart(true)]);
-        assert_eq!(h.click("Open log folder", 0), [UiAction::OpenLogFolder]);
         let mut empty = Harness::new(WINDOW_SIZE, Vec::new(), Vec::new());
         assert_eq!(empty.click("+  Add rule", 0), [UiAction::AddRule]);
     }

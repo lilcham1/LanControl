@@ -25,6 +25,7 @@ The [user guide](docs/USER-GUIDE.md) explains everything in the window.
 
 - One download cannot be faster than the connection it is on. Combining helps programs that open many connections.
 - **Anti-cheat:** normally LanControl uses the [WinDivert](https://reqrypt.org/windivert.html) network driver. Some strict anti-cheats may not accept it. Use Anti-cheat mode and restart the PC before you play such a game. Nobody can promise that every anti-cheat accepts it.
+- LanControl looks for a newer version once a day, on GitHub. You can turn that off.
 - A rule applies right away, also to programs that already run. Games and calls keep a match that is in progress on its connection.
 
 ## Build

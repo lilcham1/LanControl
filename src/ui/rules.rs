@@ -603,7 +603,7 @@ mod tests {
         let rules = (0..15).map(|n| rule(&format!("p{n}.exe"), combined([1]))).collect();
         let mut h = Harness::new(WINDOW_SIZE, vec![link(1, "Wi-Fi", true)], rules);
         let last = "Remove the rule for p14.exe";
-        let fold = h.places("Start with Windows")[0].top();
+        let fold = h.size[1];
         assert!(h.node(last).top() > fold);
         for _ in 0..60 {
             h.press(Key::Tab);
@@ -667,9 +667,9 @@ mod tests {
         let links = (1..=8).map(|n| link(n, &format!("Adapter {n}"), n < 7)).collect();
         let mut h = Harness::new(WINDOW_MIN_SIZE, links, two_rules());
         let top = h.places("LanControl")[0].bottom();
-        let fold = h.places("Start with Windows")[0].top();
+        let fold = h.size[1];
         let eye = "Show IP addresses";
-        for (key, start, want) in [(Key::Tab, eye, ["Other adapters (2)", ADD]), (Key::ArrowUp, REMOVE_TWO, [ADD, eye])] {
+        for (key, start, want) in [(Key::Tab, eye, ["Other adapters (2)", ADD]), (Key::ArrowUp, REMOVE_TWO, [ADD, "Other adapters (2)"])] {
             while h.focused().as_deref() != Some(start) {
                 h.press(Key::Tab);
             }
@@ -677,7 +677,7 @@ mod tests {
             for _ in 0..12 {
                 h.press(key);
                 let Some(name) = h.focused() else { continue };
-                if ["Start with Windows", "Open log folder"].contains(&name.as_str()) {
+                if name.starts_with("Settings") || name == "Minimize" {
                     break;
                 }
                 let rect = h.node(&name);
@@ -799,7 +799,7 @@ mod tests {
     fn the_first_rules_and_the_empty_state_fit_the_default_window() {
         let links = (1..=4).map(|n| link(n, &format!("Adapter {n}"), n < 4)).collect();
         let mut h = Harness::new(WINDOW_SIZE, links, Vec::new());
-        let fold = h.places("Start with Windows")[0].top() - 14.0;
+        let fold = h.size[1] - 14.0;
         assert!(h.node("+  Add rule").bottom() < fold);
         h.config.rules = (1..=3).map(|n| rule(&format!("p{n}.exe"), combined([1, 2]))).collect();
         assert!(h.node("Remove the rule for p3.exe").bottom() < fold);

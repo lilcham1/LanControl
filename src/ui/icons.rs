@@ -354,10 +354,12 @@ pub enum Glyph {
     Pause,
     /// Goes on after [`Pause`](Self::Pause).
     Play,
+    /// The settings.
+    Gear,
 }
 
 impl Glyph {
-    pub const ALL: [Glyph; 17] = [
+    pub const ALL: [Glyph; 18] = [
         Glyph::Ethernet,
         Glyph::WiFi,
         Glyph::Phone,
@@ -375,6 +377,7 @@ impl Glyph {
         Glyph::EyeOff,
         Glyph::Pause,
         Glyph::Play,
+        Glyph::Gear,
     ];
 }
 
@@ -604,6 +607,21 @@ fn glyph_shapes(rect: Rect, pixels_per_point: f32, glyph: Glyph, color: Color32)
             for x in [-3.0, 3.0] {
                 p.line((x, -5.0), (x, 5.0));
             }
+        }
+        // Eight teeth around a hole.
+        Glyph::Gear => {
+            const TEETH: usize = 8;
+            let step = TAU / TEETH as f32;
+            let outline: Vec<Pos2> = (0..TEETH)
+                .flat_map(|i| {
+                    let a = step * i as f32 - FRAC_PI_2;
+                    [(a - 0.2, 6.6), (a + 0.2, 6.6), (a + step / 2.0 - 0.25, 4.9), (a + step / 2.0 + 0.25, 4.9)]
+                })
+                .map(|(angle, r)| p.free((r * angle.cos(), r * angle.sin())))
+                .collect();
+            p.closed(outline);
+            let (c, r) = (p.centre, p.unit * 2.1);
+            p.ellipse(c, Vec2::splat(r));
         }
         Glyph::Play => {
             let triangle = [(-3.5, -5.5), (5.5, 0.0), (-3.5, 5.5)].map(|c| p.free(c));

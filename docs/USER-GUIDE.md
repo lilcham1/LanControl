@@ -30,6 +30,9 @@ The pill at the top right says what LanControl is doing:
 | **Restart needed** | Anti-cheat mode is on, but the driver is still loaded. Restart your PC before you play. |
 | **Stepped aside** | You have rules, but they don't apply now because something went wrong. Every program uses Windows' default connection. |
 
+The **gear** next to it opens the settings: Start with Windows, Anti-cheat mode,
+updates and the log folder.
+
 The window follows Windows' light or dark mode.
 
 ### Connections
@@ -156,10 +159,11 @@ Store and the Xbox app, so the rule is for those too.
 
 #### Games with strict anti-cheat
 
-Some games are marked **Anti-cheat**: they have an anti-cheat that may not accept
-LanControl's network driver. Before you play one of these, use
-[Anti-cheat mode](#anti-cheat-mode). The mark is a hint: a game without it can
-have an anti-cheat that LanControl does not know.
+Some games have an anti-cheat that may not accept LanControl's network driver.
+While [Anti-cheat mode](#anti-cheat-mode) is off, these are greyed out and marked
+**Needs Anti-cheat mode**, and they cannot get a rule. Turn on Anti-cheat mode
+first; then they are marked **Anti-cheat** and can get one. The mark is a hint: a
+game without it can have an anti-cheat that LanControl does not know.
 
 **Devices on your home network**, such as a printer or a network drive, stay
 within reach of a program with a rule. If the connection you chose is not on
@@ -175,7 +179,7 @@ on.
 With this switch on, LanControl never loads its network driver, also not when it
 starts with Windows. It uses Windows' own routing table instead, as a VPN does.
 
-1. Turn on **Anti-cheat mode** at the bottom of the window. Don't do it during a
+1. Turn on **Anti-cheat mode** in the settings (the gear at the top). Don't do it during a
    match: connections that LanControl moved are cut.
 2. Choose the connection for your game after **Everything uses**.
 3. **Restart the PC.** The driver stays loaded until then. Choose *Restart*, not
@@ -204,7 +208,7 @@ back then, and when you quit LanControl.
 
 ### Start with Windows
 
-**Start with Windows** starts LanControl, minimized to the tray, when you sign in.
+**Start with Windows**, in the settings (the gear at the top), starts LanControl, minimized to the tray, when you sign in.
 It then starts with administrator rights and without asking. So if LanControl is
 in a folder that other programs can change, such as Downloads, one of them could
 replace it and get those rights too. LanControl warns you when you turn this on
@@ -291,6 +295,15 @@ down:
   is left alone.
 - Very short connections may wait up to 15 ms the first time, while LanControl
   decides where they go.
+
+## Updates
+
+Once a day, LanControl asks GitHub whether a newer version is out; nothing about
+you is sent. When there is one, it says so once, and the gear at the top gets a
+dot. Click the gear and then **Download** to open the download page. To update, quit LanControl from the tray and replace the files in its
+folder; your rules and settings stay.
+
+To turn this off, click the gear and untick **Check for updates**.
 
 ## Files
 

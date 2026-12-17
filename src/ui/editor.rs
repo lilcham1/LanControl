@@ -127,7 +127,11 @@ impl RuleEditor {
     /// connection. Does nothing when editing: what a rule is for is fixed.
     pub fn choose_program(&mut self, path: PathBuf) {
         if self.editing.is_none() {
-            (self.name, self.folder, self.strict_anticheat) = (None, None, false);
+            // A program picked by hand, in a game's folder, is that game.
+            let strict = self.apps.iter().any(|a| {
+                a.strict_anticheat && (a.program == path || a.folder.as_ref().is_some_and(|f| path.starts_with(f)))
+            });
+            (self.name, self.folder, self.strict_anticheat) = (None, None, strict);
             self.program = Some(path);
             self.next();
         }

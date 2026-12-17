@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! ui_preview [--dark | --light] [--empty] [--notices] [--many] [--down-rule]
-//!            [--long] [--demo] [--zoom 2] [--paused] [--anticheat] [--ask] [--phone] [--apps] [--confirm] [--show-ip] [--glyphs] [--scroll]
+//!            [--long] [--demo] [--zoom 2] [--paused] [--anticheat] [--ask] [--phone] [--apps] [--newer] [--settings] [--confirm] [--show-ip] [--glyphs] [--scroll]
 //!            [--editor | --edit N] [--search TEXT] [--program NAME] [--pick N]...
 //!            [--size 760x520] [--renderer glow|wgpu|no-glow]
 //!            [--screenshot out.png]
@@ -61,7 +61,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "ui_preview [--dark | --light] [--empty] [--notices] [--many] [--down-rule] \
-                     [--long] [--demo] [--zoom N] [--paused] [--anticheat] [--ask] [--phone] [--apps] [--confirm] [--show-ip] [--glyphs] [--scroll] [--size WxH] \
+                     [--long] [--demo] [--zoom N] [--paused] [--anticheat] [--ask] [--phone] [--apps] [--newer] [--settings] [--confirm] [--show-ip] [--glyphs] [--scroll] [--size WxH] \
                      [--editor | --edit N] [--search TEXT] [--program NAME] [--pick N]... \
                      [--renderer glow|wgpu|no-glow] [--screenshot FILE.png] | --icon FILE.ico";
 /// Frames drawn before the screenshot: fonts and layout settle.
@@ -101,8 +101,10 @@ struct Args {
     paused: bool,
     anticheat: bool,
     ask: bool,
+    settings: bool,
     phone: bool,
     apps: bool,
+    newer: bool,
     confirm: bool,
     show_ip: bool,
     glyphs: bool,
@@ -142,8 +144,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--paused" => out.paused = true,
             "--anticheat" => out.anticheat = true,
             "--ask" => out.ask = true,
+            "--settings" => out.settings = true,
             "--phone" => out.phone = true,
             "--apps" => out.apps = true,
+            "--newer" => out.newer = true,
             "--confirm" => out.confirm = true,
             "--show-ip" => out.show_ip = true,
             "--glyphs" => out.glyphs = true,
@@ -365,6 +369,7 @@ fn phone_apps() -> Vec<AppUse> {
 // ---- the window ----
 
 struct Preview {
+    newer: bool,
     phone_used: Option<u64>,
     links: Vec<Link>,
     config: Config,
@@ -394,6 +399,7 @@ struct Shot {
 impl Preview {
     fn new(args: &Args, shot: Option<Shot>) -> Preview {
         let mut p = Preview {
+            newer: args.newer,
             phone_used: (!args.empty).then_some(16_430_000_000),
             links: links(args.many),
             config: config(args),
@@ -421,6 +427,7 @@ impl Preview {
             p.window.confirm_delete.open(1, rule, false);
         }
         p.window.asks_mode = args.ask;
+        p.window.open_settings = args.settings;
         if args.phone {
             p.window.phone = Some(PhoneDraft::new(p.phone_used.unwrap_or(0), &p.config));
         }
@@ -497,7 +504,7 @@ impl Preview {
                     panel.browsed(Some(r"C:\Windows\System32\calc.exe".into()));
                 }
             }
-            UiAction::OpenLogFolder => {}
+            UiAction::OpenLogFolder | UiAction::OpenDownload | UiAction::SetUpdateCheck(_) => {}
         }
     }
 }
@@ -564,6 +571,7 @@ impl eframe::App for Preview {
             phone_apps: &phone_apps(),
             file_dialog: false,
             version: env!("CARGO_PKG_VERSION"),
+            newer: self.newer.then_some(lancontrol::update::Version(1, 5, 0)),
         };
         for action in views::main_window(ui, &state, &mut self.icons, &mut self.window) {
             self.on_action(action);

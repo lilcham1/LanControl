@@ -25,18 +25,17 @@ const RESTART: &str = "Restart your PC before you play: the driver stays loaded 
 const READY: &str = "The network driver is not loaded.";
 const LIMITS: &str = "Your rules now move downloads and web traffic only. Games and calls always use this connection.";
 
-/// The switch in the footer. It only opens the question.
-pub(super) fn mode_switch(ui: &mut Ui, s: &ViewState, w: &mut WindowState, p: &Palette) {
+/// The switch in the settings. It only opens the question; `true` when it
+/// was clicked.
+pub(super) fn mode_switch(ui: &mut Ui, s: &ViewState, w: &mut WindowState, p: &Palette) -> bool {
     let mut on = s.config.anticheat_mode;
-    let resp = switch(ui, &mut on, SWITCH, p);
-    if w.focus.take_if(|f| *f == FocusOn::ModeSwitch).is_some() {
-        resp.request_focus();
-    }
-    if resp.on_hover_text("For games whose anti-cheat may not accept LanControl's network driver").clicked() {
+    let clicked = switch(ui, &mut on, SWITCH, p).clicked();
+    if clicked {
         w.confirm_delete.close();
         w.asks_mode = !w.asks_mode;
         w.focus = w.asks_mode.then_some(FocusOn::ModeQuestion);
     }
+    clicked
 }
 
 /// The card, if the mode is on or asked about.
@@ -76,7 +75,7 @@ fn question(ui: &mut Ui, s: &ViewState, w: &mut WindowState, p: &Palette, out: &
         }
         if yes.clicked() || no.clicked() || escape {
             w.asks_mode = false;
-            w.focus = Some(FocusOn::ModeSwitch);
+            w.focus = Some(FocusOn::Settings);
         }
     });
 }
@@ -112,6 +111,7 @@ mod tests {
     use crate::ui::harness::{Harness, link, rule};
     use crate::config::Target;
     use crate::links::LinkId;
+    use crate::ui::settings::SETTINGS;
     use crate::ui::views::{WINDOW_MIN_SIZE, WINDOW_SIZE};
 
     fn window() -> Harness {
@@ -124,14 +124,18 @@ mod tests {
     fn the_switch_asks_first_both_ways() {
         let mut h = window();
         for (on, title, yes) in [(true, ON_QUESTION.0, "Turn on"), (false, OFF_QUESTION.0, "Turn off")] {
+            h.invoke(SETTINGS);
             assert_eq!(h.click(SWITCH, 0), []);
+            h.frame(Vec::new());
+            assert!(h.places(SWITCH).is_empty() || !on, "the menu closed");
             assert_eq!(h.places(title).len(), 1);
             assert_eq!(h.focused().as_deref(), Some("Cancel"));
             assert_eq!(h.press(Key::Escape), []);
             h.frame(Vec::new());
             assert!(h.places(title).is_empty());
-            assert_eq!(h.focused().as_deref(), Some(SWITCH), "back where it was");
+            assert_eq!(h.focused().as_deref(), Some(SETTINGS), "back on the gear");
 
+            h.invoke(SETTINGS);
             h.click(SWITCH, 0);
             assert_eq!(h.click(yes, 0), [UiAction::SetAntiCheat(on)]);
             h.react(vec![UiAction::SetAntiCheat(on)]);
@@ -166,6 +170,7 @@ mod tests {
         assert!(last.top() > h.size[1]);
         h.frame(vec![eframe::egui::Event::PointerMoved([200.0, 200.0].into())]);
         h.invoke("Edit the rule for 19.exe");
+        h.invoke(SETTINGS);
         h.click(SWITCH, 0);
         h.frame(Vec::new());
         let cancel = h.node("Cancel");

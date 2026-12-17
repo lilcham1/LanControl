@@ -63,6 +63,7 @@ pub struct Harness {
     pub phone_used: Option<u64>,
     pub phone_apps: Vec<AppUse>,
     pub file_dialog: bool,
+    pub newer: Option<crate::update::Version>,
     pub throughput: HashMap<LinkId, Throughput>,
     pub history: SpeedHistory,
     pub hues: LinkHues,
@@ -101,6 +102,7 @@ impl Harness {
             phone_used: None,
             phone_apps: Vec::new(),
             file_dialog: false,
+            newer: None,
             throughput: HashMap::new(),
             history: SpeedHistory::new(),
             hues: LinkHues::default(),
@@ -132,6 +134,7 @@ impl Harness {
                 phone_apps: &self.phone_apps,
                 file_dialog: self.file_dialog,
                 version: "1.2.3",
+                newer: self.newer,
             };
             actions.extend(main_window(ui, &state, &mut self.icons, &mut self.window));
         });

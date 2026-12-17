@@ -24,6 +24,7 @@ pub mod picker;
 pub mod procs;
 pub mod single_instance;
 pub mod ui;
+pub mod update;
 pub mod usage;
 pub mod winupdate;
 #[cfg(test)]

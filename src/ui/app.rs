@@ -13,6 +13,7 @@ use crate::ui::model::{self, SentRules, Severity, SpeedHistory, Status};
 use crate::ui::notices::{Notices, toast_text};
 use crate::ui::theme;
 use crate::ui::tray::{self, CloseAction, Tray, TrayAction, TrayState, on_close_request};
+use crate::update::{self, Version};
 use crate::usage::{self, Usage};
 use crate::ui::views::{self, UiAction, ViewState, WindowState};
 use crate::{log_error, log_info, log_warn};
@@ -25,6 +26,11 @@ use std::time::{Duration, Instant};
 const POLL: Duration = Duration::from_millis(250);
 /// How often the phone data used is saved.
 const SAVE_USAGE: Duration = Duration::from_secs(60);
+/// How often to look for a newer version, and again after a failure.
+const UPDATE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+const UPDATE_RETRY: Duration = Duration::from_secs(60 * 60);
+/// The first look, after the start, when other things are done.
+const UPDATE_FIRST: Duration = Duration::from_secs(20);
 
 pub struct LanControlApp {
     config: Config,
@@ -57,6 +63,10 @@ pub struct LanControlApp {
     /// What ran when the panel for a new rule was opened.
     running: Vec<RunningProgram>,
     quitting: bool,
+    /// A newer version that is out, and the look for one.
+    newer: Option<Version>,
+    updating: Option<Background<Result<Version, String>>>,
+    next_update_check: Instant,
     /// Frames left in which to re-assert "hidden" for `--minimized`.
     hide_frames: u8,
     /// The config file on disk could not be loaded or backed up: back it up
@@ -139,6 +149,9 @@ impl LanControlApp {
             looking: None,
             running: Vec::new(),
             quitting: false,
+            newer: None,
+            updating: None,
+            next_update_check: Instant::now() + UPDATE_FIRST,
             hide_frames: if start_hidden { 5 } else { 0 },
             config_needs_backup,
         }
@@ -195,6 +208,36 @@ impl LanControlApp {
             Ok(()) => self.usage_saved.0 = self.usage.clone(),
             Err(e) => log_warn!("phone data could not be saved: {e}"),
         }
+    }
+
+    /// Asks GitHub once a day, on another thread, whether a newer version
+    /// is out, and says so once for each.
+    fn check_for_update(&mut self, ctx: &egui::Context) {
+        if let Some(found) = self.updating.as_ref().and_then(Background::poll) {
+            self.updating = None;
+            match found {
+                Some(Ok(latest)) if latest > Version::current() && !self.config.no_update_check => {
+                    if self.newer != Some(latest) {
+                        log_info!("LanControl {latest} is out");
+                        let text = format!("LanControl {latest} is out. Click the gear at the top to download it.");
+                        self.report(text, Severity::Info);
+                    }
+                    self.newer = Some(latest);
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    log_warn!("could not look for a newer version: {e}");
+                    self.next_update_check = Instant::now() + UPDATE_RETRY;
+                }
+                None => log_error!("the look for a newer version ended without an answer"),
+            }
+        }
+        if self.config.no_update_check || self.updating.is_some() || Instant::now() < self.next_update_check {
+            return;
+        }
+        self.next_update_check = Instant::now() + UPDATE_EVERY;
+        let ctx = ctx.clone();
+        self.updating = Background::start("update check", update::latest, move || ctx.request_repaint());
     }
 
     fn report(&mut self, text: String, severity: Severity) {
@@ -382,6 +425,20 @@ impl LanControlApp {
             }
             UiAction::DismissNotice(id) => self.notices.dismiss(id),
             UiAction::SetAutostart(on) => self.set_autostart(on),
+            UiAction::OpenDownload => {
+                if let Err(e) = open_in_explorer(update::RELEASES) {
+                    self.report(format!("Could not open the download page: {e}"), Severity::Error);
+                }
+            }
+            UiAction::SetUpdateCheck(on) => {
+                self.config.no_update_check = !on;
+                if on {
+                    self.next_update_check = Instant::now();
+                } else {
+                    self.newer = None;
+                }
+                self.commit();
+            }
             UiAction::OpenLogFolder => {
                 if let Err(e) = open_log_folder() {
                     self.report(format!("Could not open the log folder: {e}"), Severity::Error);
@@ -465,8 +522,14 @@ impl LanControlApp {
 /// Opens `%APPDATA%\LanControl` in Explorer, started by its full path (this
 /// process is elevated: never whatever `explorer.exe` a search finds first).
 fn open_log_folder() -> std::io::Result<()> {
+    open_in_explorer(config::app_dir())
+}
+
+/// Opens a folder or web page as the user, not as an administrator: Explorer
+/// hands it to the one that already runs.
+fn open_in_explorer(what: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
     let explorer = autostart::windows_dir()?.join("explorer.exe");
-    std::process::Command::new(explorer).arg(config::app_dir()).spawn().map(|_| ())
+    std::process::Command::new(explorer).arg(what).spawn().map(|_| ())
 }
 
 /// Every notice goes through here: to the window and the log, and as a toast
@@ -496,6 +559,7 @@ impl eframe::App for LanControlApp {
     /// handled with the window hidden.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_engine();
+        self.check_for_update(ctx);
         self.check_engine();
         self.handle_tray(ctx);
         // A second launch (e.g. a double-click while only the tray icon is
@@ -547,6 +611,7 @@ impl eframe::App for LanControlApp {
             phone_used: self.usage.shown(&self.links, self.config.phone_limit_gb).then(|| self.usage.used()),
             file_dialog: self.browsing.is_some(),
             version: env!("CARGO_PKG_VERSION"),
+            newer: self.newer,
         };
         for action in views::main_window(ui, &state, &mut self.icons, &mut self.window) {
             self.on_action(&ctx, action);

@@ -94,6 +94,9 @@ pub struct Config {
     /// The day on which the phone's month starts, if not the 1st.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phone_month_day: Option<u8>,
+    /// Do not ask GitHub whether a newer version is out.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_update_check: bool,
 }
 
 #[derive(Debug)]

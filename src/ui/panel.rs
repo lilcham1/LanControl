@@ -108,6 +108,9 @@ impl EditorPanel {
     /// was opened has changed or gone meanwhile, nothing changes, and the
     /// error says so.
     pub(super) fn save(&self, config: &mut Config, links: &[Link]) -> Result<(), String> {
+        if blocked(self.editor.strict_anticheat, config) {
+            return Err(BLOCKED.into());
+        }
         let Some(rule) = self.editor.rule(links) else { return Ok(()) };
         let Some((index, original)) = &self.original else {
             model::upsert_rule(config, rule);
@@ -172,7 +175,7 @@ pub(super) fn editor_panel(
         let step = panel.editor.step;
         header(ui, head, title, step, p);
         let first = match step {
-            EditorStep::Program => Some(program_step(ui, body, panel, icons, enter, p)),
+            EditorStep::Program => Some(program_step(ui, body, panel, icons, enter, look.s.config, p)),
             EditorStep::Connection => connection_step(ui, body, panel, icons, &look),
         };
         if panel.focused != Some(step) {
@@ -214,6 +217,14 @@ fn header(ui: &mut Ui, rect: Rect, title: &str, step: EditorStep, p: &Palette) {
 
 /// Why Save is disabled.
 const NOTHING_PICKED: &str = "Pick a connection to save the rule.";
+const BLOCKED: &str = "This game's anti-cheat may not accept LanControl's network driver, so it can get a rule \
+                       only in Anti-cheat mode. Turn that on in the settings (the gear at the top) first.";
+const BLOCKED_SHORT: &str = "Needs Anti-cheat mode";
+
+/// A game whose anti-cheat may not accept the driver, outside Anti-cheat mode.
+fn blocked(strict_anticheat: bool, config: &Config) -> bool {
+    strict_anticheat && !config.anticheat_mode
+}
 
 /// The buttons, always in sight. `enter`: Enter was pressed for the main one.
 fn footer(
@@ -250,7 +261,9 @@ fn footer(
             }
         }
         EditorStep::Connection => {
-            let can_save = panel.editor.can_save(links);
+            let blocked = blocked(panel.editor.strict_anticheat, look.s.config);
+            let why = if blocked { BLOCKED_SHORT } else { NOTHING_PICKED };
+            let can_save = panel.editor.can_save(links) && !blocked;
             let editing = panel.editor.editing.is_some();
             if !editing && ui.put(left, Button::new("Back")).clicked() {
                 panel.editor.back();
@@ -259,14 +272,14 @@ fn footer(
                 let from = if editing { left.left() } else { left.right() + GAP };
                 let room = Rect::from_min_max(pos2(from, inner.top()), pos2(right(2.0).left() - GAP, inner.bottom()));
                 in_rect(ui, room, Layout::right_to_left(Align::Center), |ui| {
-                    ui.add(Label::new(RichText::new(NOTHING_PICKED).small().color(p.text_muted)).truncate());
+                    ui.add(Label::new(RichText::new(why).small().color(p.text_muted)).truncate());
                 });
             }
             if cancel(ui, right(2.0)) {
                 action = Some(PanelAction::Cancel);
             }
             let save = |ui: &mut Ui| ui.put(right(1.0), |ui: &mut Ui| primary_button(ui, "Save", p));
-            let save = ui.add_enabled_ui(can_save, save).inner.on_disabled_hover_text(NOTHING_PICKED);
+            let save = ui.add_enabled_ui(can_save, save).inner.on_disabled_hover_text(if blocked { BLOCKED } else { why });
             panel.leave_enter.push(save.id);
             if save.clicked() || (enter && can_save) {
                 action = Some(PanelAction::Save);
@@ -316,6 +329,7 @@ fn program_step(
     panel: &mut EditorPanel,
     icons: &mut IconCache,
     enter: bool,
+    config: &Config,
     p: &Palette,
 ) -> Id {
     let inner = body.shrink2(vec2(PADDING, 14.0));
@@ -369,7 +383,9 @@ fn program_step(
                     // Enter in the search box picks the first: it stands out.
                     let first = first_app.is_some_and(|f| std::ptr::eq(f, app));
                     let next = first && searching && ui.memory(|m| m.has_focus(search.id));
-                    if app_row(ui, rect, app, chosen == Some(&app.program), next, icons, p).clicked() {
+                    let is_blocked = blocked(app.strict_anticheat, config);
+                    let row = app_row(ui, rect, app, chosen == Some(&app.program), next, is_blocked, icons, p);
+                    if row.clicked() && !is_blocked {
                         picked = Some(app.clone());
                     }
                 }
@@ -378,7 +394,7 @@ fn program_step(
         });
     }
     if enter && searching {
-        picked = first_app.cloned();
+        picked = first_app.filter(|a| !blocked(a.strict_anticheat, config)).cloned();
     }
     if let Some(app) = picked {
         panel.editor.choose_app(&app);
@@ -459,13 +475,16 @@ fn header_row(ui: &mut Ui, rect: Rect, text: &str, p: &Palette) {
 }
 
 /// One game, app or program: its icon, its name, the folder it is in, and
-/// what is special about it. `next`: Enter picks it.
+/// what is special about it. `next`: Enter picks it. `blocked`: it cannot be
+/// picked; it says why.
+#[allow(clippy::too_many_arguments)]
 fn app_row(
     ui: &mut Ui,
     rect: Rect,
     app: &App,
     chosen: bool,
     next: bool,
+    blocked: bool,
     icons: &mut IconCache,
     p: &Palette,
 ) -> Response {
@@ -478,7 +497,8 @@ fn app_row(
     }
     // All of the last section are running.
     let running = app.running && app.kind != Kind::Program;
-    let spoken = [(running, ", running"), (app.strict_anticheat, ", strict anti-cheat")];
+    let strict = if blocked { ", needs Anti-cheat mode" } else { ", strict anti-cheat" };
+    let spoken = [(running, ", running"), (app.strict_anticheat, strict)];
     let spoken = spoken.iter().filter(|s| s.0).fold(app.name.clone(), |name, s| name + s.1);
     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, chosen, &spoken));
     // An icon is read from disk when it is first asked for.
@@ -488,7 +508,7 @@ fn app_row(
     let back = rect.shrink2(vec2(4.0, 1.0));
     if chosen {
         ui.painter().rect_filled(back, theme::BUTTON_RADIUS, theme::tint(p.accent, p.card));
-    } else if resp.hovered() || next {
+    } else if (resp.hovered() || next) && !blocked {
         ui.painter().rect_filled(back, theme::BUTTON_RADIUS, p.card_hover);
     }
     if resp.is_pointer_button_down_on() {
@@ -507,7 +527,8 @@ fn app_row(
         paint_glyph(ui.painter(), check, Glyph::Check, p.accent);
         right = check.left() - GAP;
     }
-    for (text, color) in [(running, "Running", p.ok), (app.strict_anticheat, "Anti-cheat", p.warn)]
+    let strict = if blocked { BLOCKED_SHORT } else { "Anti-cheat" };
+    for (text, color) in [(running, "Running", p.ok), (app.strict_anticheat, strict, p.warn)]
         .into_iter()
         .filter_map(|(on, text, color)| on.then_some((text, color)))
     {
@@ -516,12 +537,16 @@ fn app_row(
         ui.painter().galley(pos2(right, y - mark.size().y / 2.0 + 0.5), mark, color);
         right -= GAP;
     }
-    let name = elided(ui, &app.name, TextStyle::Body.resolve(ui.style()), p.text, (right - left) * 0.6);
+    let text = if blocked { p.text_muted } else { p.text };
+    let name = elided(ui, &app.name, TextStyle::Body.resolve(ui.style()), text, (right - left) * 0.6);
     let folder_left = left + name.size().x + GAP;
     let folder = app.folder.as_deref().or(app.program.parent()).map(|d| d.display().to_string()).unwrap_or_default();
     let folder = elided(ui, &folder, TextStyle::Small.resolve(ui.style()), p.text_muted, right - folder_left);
-    ui.painter().galley(pos2(left, y - name.size().y / 2.0), name, p.text);
+    ui.painter().galley(pos2(left, y - name.size().y / 2.0), name, text);
     ui.painter().galley(pos2(folder_left, y - folder.size().y / 2.0 + 0.5), folder, p.text_muted);
+    if blocked {
+        return resp.on_hover_text(BLOCKED);
+    }
     resp.on_hover_text(app.program.display().to_string())
 }
 
@@ -552,9 +577,7 @@ fn connection_content(ui: &mut Ui, panel: &mut EditorPanel, icons: &mut IconCach
         let why = "In Anti-cheat mode a rule moves downloads and web traffic only. Games and calls use your main connection.";
         note(ui, why, p.accent, p);
     } else if panel.editor.strict_anticheat {
-        let why = "This game's anti-cheat may not accept LanControl's network driver. \
-                   Before you play it, turn on Anti-cheat mode and restart your PC.";
-        note(ui, why, p.warn, p);
+        note(ui, BLOCKED, p.warn, p);
     }
     if panel.original.is_none() {
         replace_note(ui, &draft, s, p);
@@ -867,7 +890,7 @@ mod tests {
         let mut h = window(vec![rule(r"D:\dota\bin\dota2.exe", to(3)), rule(r"D:\dota\other.exe", to(1)), rule("b.exe", to(1))]);
         h.apps = installed();
         h.act(ADD);
-        let tops: Vec<f32> = ["Games", "Dota 2, running", "ELDEN RING, strict anti-cheat", "Apps", "Steam, running", "Other running programs", "notepad.exe"]
+        let tops: Vec<f32> = ["Games", "Dota 2, running", "ELDEN RING, needs Anti-cheat mode", "Apps", "Steam, running", "Other running programs", "notepad.exe"]
             .map(|l| h.node(l).top())
             .into();
         assert!(tops.is_sorted_by(|a, b| a < b), "{tops:?}");
@@ -882,15 +905,36 @@ mod tests {
         assert_eq!(h.config.rules, [dota, rule("b.exe", to(1))]);
 
         h.act(ADD);
-        h.act("ELDEN RING, strict anti-cheat");
-        assert!(h.picture().contains("turn on Anti-cheat mode and restart your PC"));
-        assert!(!h.picture().contains("already has"));
-        h.act("Back");
+        h.act("ELDEN RING, needs Anti-cheat mode");
+        assert!(h.is_open() && !h.picture().contains("Back"), "not picked: {}", h.picture());
         h.act("Steam, running");
         assert!(!h.picture().contains("anti-cheat"));
         h.act("Wi-Fi, up");
         h.act("Save");
         assert_eq!(h.config.rules[2], Rule { name: Some("Steam".into()), ..rule(r"C:\s\steam.exe", to(2)) });
+    }
+
+    #[test]
+    fn a_game_with_strict_anti_cheat_needs_anti_cheat_mode() {
+        let mut h = window(two_rules());
+        h.apps = installed();
+        h.act(ADD);
+        h.act("ELDEN RING, needs Anti-cheat mode");
+        assert!(h.places("Back").is_empty(), "not picked");
+        // Nor by hand, from its folder.
+        h.window.editor.as_mut().unwrap().browsed(Some(r"D:\er\bin\start.exe".into()));
+        h.frame(Vec::new());
+        assert!(h.picture().contains("only in Anti-cheat mode"));
+        assert!(h.act("Wi-Fi, up").is_empty());
+        assert_eq!(h.act("Save"), [], "Save is off");
+        h.act("Cancel");
+
+        h.config.anticheat_mode = true;
+        h.act(ADD);
+        h.act("ELDEN RING, strict anti-cheat");
+        h.act("Wi-Fi, up");
+        assert_eq!(h.act("Save"), [UiAction::SaveRule]);
+        assert_eq!(h.config.rules.len(), 3);
     }
 
     #[test]
@@ -905,7 +949,7 @@ mod tests {
             seen.extend(h.focused());
         }
         let last = "notepad.exe";
-        assert_eq!(seen, ["Dota 2, running", "ELDEN RING, strict anti-cheat", "Steam, running", last, last]);
+        assert_eq!(seen, ["Dota 2, running", "ELDEN RING, needs Anti-cheat mode", "Steam, running", last, last]);
         for _ in 0..4 {
             h.press(Key::ArrowUp);
         }
@@ -1043,15 +1087,14 @@ mod tests {
     }
 
     /// All that the main window offers, with the panel open.
-    const BEHIND: [&str; 8] = [
+    const BEHIND: [&str; 7] = [
         "Show IP addresses",
         "Other adapters (1)",
         ADD,
         "Edit the rule for one.exe",
         "Remove the rule for one.exe",
         "Dismiss information: A notice",
-        "Start with Windows",
-        "Open log folder",
+        "Settings",
     ];
 
     #[test]
@@ -1355,6 +1398,7 @@ mod tests {
         let running = RunningProgram { path: program.clone().into(), name: "a long name ".repeat(20) };
         h.apps = vec![App { folder, strict_anticheat: true, kind: Kind::App, ..running.into() }];
         h.window.addresses = Addresses::Shown;
+        h.config.anticheat_mode = true; // or the strict app could not be picked
         h.speeds(98_765_432_100, 98_765_432_100);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), WINDOW_MIN_SIZE.into());
         h.react(vec![UiAction::AddRule]); // its button is below the fold
