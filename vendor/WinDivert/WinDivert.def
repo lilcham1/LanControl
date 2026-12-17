@@ -1,0 +1,35 @@
+; The functions of WinDivert.dll. WinDivert.lib is made from this, as the one that
+; comes with WinDivert cannot be used with /DELAYLOAD:
+;   lib /def:WinDivert.def /machine:x64 /out:WinDivert.lib
+LIBRARY WinDivert.dll
+EXPORTS
+    WinDivertClose
+    WinDivertGetParam
+    WinDivertHelperCalcChecksums
+    WinDivertHelperCompileFilter
+    WinDivertHelperDecrementTTL
+    WinDivertHelperEvalFilter
+    WinDivertHelperFormatFilter
+    WinDivertHelperFormatIPv4Address
+    WinDivertHelperFormatIPv6Address
+    WinDivertHelperHashPacket
+    WinDivertHelperHtonIPv6Address
+    WinDivertHelperHtonIpv6Address
+    WinDivertHelperHtonl
+    WinDivertHelperHtonll
+    WinDivertHelperHtons
+    WinDivertHelperNtohIPv6Address
+    WinDivertHelperNtohIpv6Address
+    WinDivertHelperNtohl
+    WinDivertHelperNtohll
+    WinDivertHelperNtohs
+    WinDivertHelperParseIPv4Address
+    WinDivertHelperParseIPv6Address
+    WinDivertHelperParsePacket
+    WinDivertOpen
+    WinDivertRecv
+    WinDivertRecvEx
+    WinDivertSend
+    WinDivertSendEx
+    WinDivertSetParam
+    WinDivertShutdown

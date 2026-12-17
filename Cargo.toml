@@ -1,0 +1,55 @@
+[package]
+name = "wirefork"
+version = "1.0.0"
+edition = "2024"
+default-run = "wirefork"
+
+[features]
+# Test-only stall hook (divert::stall, router_smoke --stall-after). Never in
+# default features: the shipped app cannot contain it.
+stall-test = []
+
+[dependencies]
+crossbeam-channel = "0.5.17"
+rand = "0.10.5"
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windivert = "0.6.0"
+windivert-sys = "0.10"
+# The HANDLE type windivert-sys uses (windows 0.48), for calling it directly.
+windivert-win = { package = "windows", version = "0.48", features = ["Win32_Foundation"] }
+# The default is wgpu only; see src/ui/start.rs.
+eframe = { version = "0.38.0", features = ["glow"] }
+tray-icon = "0.28.0"
+rfd = "0.18.0"
+notify-rust = "4.19.0"
+# Only for ui_preview --screenshot; already in the tree through eframe.
+png = "0.18.1"
+
+[dev-dependencies]
+ctrlc = "3.5.4"
+tempfile = "3.27.0"
+
+[build-dependencies]
+embed-resource = "3.0.12"

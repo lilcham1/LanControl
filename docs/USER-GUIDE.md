@@ -1,0 +1,288 @@
+# Wirefork — user guide
+
+Wirefork lets you choose which internet connection each program uses on this PC:
+Ethernet, Wi‑Fi or a phone tether. For example, Dota can stay on Ethernet while
+a Steam download goes over the phone, or a download can be spread over several
+connections at once.
+
+## Starting it
+
+Unzip the download to a folder in `C:\Program Files`, for example
+`C:\Program Files\Wirefork`, and run `wirefork.exe`. Windows asks for
+administrator rights, because Wirefork uses a packet driver (WinDivert) to steer
+traffic. The driver files
+(`WinDivert.dll`, `WinDivert64.sys`) must sit next to `wirefork.exe`.
+
+Only one copy of Wirefork runs at a time. Starting it again just brings up the
+window of the copy that is already running.
+
+## The window
+
+The pill at the top right says what Wirefork is doing:
+
+| Pill | Meaning |
+|---|---|
+| **Starting…** | Wirefork is getting ready. |
+| **Routing on** | Your rules apply to new connections. |
+| **No rules** | There is nothing to do: every program uses Windows' default connection. |
+| **Rules paused** | You have paused all your rules. Every program uses Windows' default connection. |
+| **Anti-cheat mode** | Wirefork routes without its network driver, and the driver is not loaded. |
+| **Restart needed** | Anti-cheat mode is on, but the driver is still loaded. Restart your PC before you play. |
+| **Stepped aside** | You have rules, but they don't apply now because something went wrong. Every program uses Windows' default connection. |
+
+The window follows Windows' light or dark mode.
+
+### Connections
+
+Each connection has a card with its name, its download (↓) and upload (↑) speed
+now, and a graph of the download speed over the last 30 seconds. Labels on the
+card:
+
+- **Default**: Windows uses this connection for every program without a rule.
+- **Up**: it works.
+- **No internet**: the adapter is on, but it is not connected to a router that
+  leads to the internet. This is usual for virtual adapters. Wirefork doesn't
+  send a rule's traffic there.
+- **Down**: it is not connected.
+
+Each connection has its own colour, on its card and in your rules. Grey means
+that it can't be used now. The colours stay the same while Wirefork runs, but
+can differ after a restart.
+
+Adapters that are down and not used in a rule are tucked away under **Other
+adapters**. Click it to see them.
+
+**IP addresses are hidden** (`••••••••`), so you can share a screenshot. The eye
+button next to **Connections** shows or hides them. They are hidden again when
+you close the window to the tray or restart Wirefork. Wirefork's log file does
+contain addresses, so look through it before you send it to someone.
+
+### Phone data
+
+With a phone connected, a line below the connections shows how much data went
+over it this month. Click **Set limit** to be warned at 80% and at 100% of a
+limit, also with a Windows notification. Wirefork only warns; it does not stop
+the data.
+
+- Set the day on which your phone plan's month starts.
+- Set **Used so far** to what your phone company says, for example when you
+  start in the middle of a month.
+
+The count covers everything that this PC sends and receives over a USB tether,
+also while Wirefork is closed, and over an iPhone's Wi‑Fi hotspot while Wirefork
+runs. Other Wi‑Fi hotspots look like any Wi‑Fi to Wirefork and are not counted.
+What the phone uses itself is not counted either, and your phone company may
+count a little differently.
+
+### Rules
+
+Each row is one rule: a game, app or program and the connections it uses. The
+pencil changes the rule, and the bin removes it after you confirm with **Yes**.
+Point at a name to see what it covers on your PC, or at a grey connection to see
+what is wrong with it. Programs without a rule use Windows' default connection.
+
+The **pause** button switches a rule off without losing it; the same button
+switches it on again. While a rule is paused, new connections of its program use
+Windows' default connection, as if there were no rule. Connections that are
+already open are not cut: they stay where they are until the program closes
+them.
+
+### Adding a rule
+
+1. Click **+ Add rule**.
+2. Pick the game or app. The list has your installed games, then your apps, then
+   other programs that are running now. Type in the search box to narrow it;
+   Enter then picks the highlighted one. Use **Browse…** to pick any `.exe` that
+   is not in the list. See [What a rule covers](#what-a-rule-covers).
+3. Pick where its traffic goes:
+   - **one connection** (for example the phone tether), or
+   - **two or more**, which makes the rule Combined. Each new connection the
+     program opens goes to one of them, weighted by how fast each one is and how
+     busy it is now. Programs that open many connections at once (Steam, torrent
+     clients, download managers) can get close to the combined speed. **Keep
+     same site on same connection** (on by default) sends everything for one
+     server over the same connection, so sites that log you out when your
+     address changes keep working.
+4. Click **Save**. The rule applies straight away. If there already was a rule
+   for the same, this one replaces it; the panel says so before you save.
+
+**Cancel** or Esc closes the panel without saving. When you change a rule, its
+program stays the same, so the panel opens at the connections. A connection that
+is unplugged or gone stays in the rule, shown in grey, until you untick it.
+
+Rules apply to **new** connections. Anything the program already had open keeps
+using the connection it started on, so restart the program (or start a new
+download) to see a new rule take effect.
+
+If none of a rule's connections can be used, the program uses Windows' default
+connection until one is back.
+
+#### What a rule covers
+
+A rule for a game or app covers **every program in its folder**, so it includes
+helper programs and keeps working after updates. The panel says which folder.
+
+A rule covers **one program file** only if you picked it with **Browse…** or from
+the running programs, or if its folder also holds other things. Steam is such a
+case: its games can be in its folder, so a rule for Steam is for Steam's own
+downloads and not for your games.
+
+If several rules fit a program, the closest one counts: first one for exactly
+that file, then the one for the innermost folder. If that rule is paused, no
+other rule takes over.
+
+Wirefork finds games from Steam, Riot, Xbox and Ubisoft, and apps in the Start
+menu. Games from other stores are often in the Start menu too. It only looks at
+files on this PC. Apps from the Microsoft Store appear only while they run, and
+a rule for one can stop matching when the app updates.
+
+#### Games with strict anti-cheat
+
+Some games are marked **Anti-cheat**: they have an anti-cheat that may not accept
+Wirefork's network driver. Before you play one of these, use
+[Anti-cheat mode](#anti-cheat-mode). The mark is a hint: a game without it can
+have an anti-cheat that Wirefork does not know.
+
+**Devices on your home network**, such as a printer or a network drive, stay
+within reach of a program with a rule. If the connection you chose is not on
+that network (a phone, for example), the program reaches them directly over your
+default connection. This works for the network that your default connection is
+on.
+
+> Tip: leave games on your default connection for the best ping. Programs
+> without a rule are only watched by Wirefork, never rerouted.
+
+### Anti-cheat mode
+
+With this switch on, Wirefork never loads its network driver, also not when it
+starts with Windows. It uses Windows' own routing table instead, as a VPN does.
+
+1. Turn on **Anti-cheat mode** at the bottom of the window. Don't do it during a
+   match: connections that Wirefork moved are cut.
+2. Choose the connection for your game after **Everything uses**.
+3. **Restart the PC.** The driver stays loaded until then. Choose *Restart*, not
+   *Shut down*, as that can keep it loaded.
+
+The pill must say **Anti-cheat mode** before you play. If it says **Restart
+needed** after a restart too, another program loaded the same driver.
+
+Your rules work differently in this mode:
+
+- Games and calls always use the connection you chose, whatever their rule says.
+- Rules move downloads and web traffic, one server at a time. The first
+  connection to a server still uses the chosen connection. Wirefork reconnects
+  Steam's downloads by itself; in other programs, pause and resume a download.
+- A server that a program without that rule uses too stays on the chosen
+  connection.
+- **Combined** gives each server one of the connections.
+- Programs without a rule use the chosen connection too. If that is your phone,
+  their traffic counts as phone data.
+
+Wirefork can't promise that every anti-cheat accepts this. Try a game in its
+menu or practice mode first.
+
+Turn the mode off to get the exact rules back. Windows' own routing also comes
+back then, and when you quit Wirefork.
+
+### Start with Windows
+
+**Start with Windows** starts Wirefork, minimized to the tray, when you sign in.
+It then starts with administrator rights and without asking. So if Wirefork is
+in a folder that other programs can change, such as Downloads, one of them could
+replace it and get those rights too. Wirefork warns you when you turn this on
+outside Program Files, and again at each start. To fix it, quit Wirefork, move
+its folder to Program Files, start it there, and turn the option off and on
+again.
+
+### Keyboard
+
+| Key | What it does |
+|---|---|
+| Ctrl+N | Opens **Add rule** |
+| Tab, arrow keys | Move through the window |
+| Enter or Space | Presses the button you are on |
+| Delete | Asks whether to remove the rule whose buttons you are on |
+| Esc | Closes the panel, or answers "Remove?" with No |
+
+In the panel, Space ticks a connection and Enter saves, unless you are on
+another button.
+
+## Tray icon
+
+Closing the window hides Wirefork to the tray, and routing keeps running.
+
+- **Blue and orange**: Wirefork is routing.
+- **Grey**: it is not: it is starting, there are no rules, all are paused, or it
+  stepped aside after an error. Or Anti-cheat mode needs a restart. Point at the icon to see which.
+
+Click the icon to open the window. Right-click it to **Show** the window or
+**Quit**. Quitting stops all routing, and every program goes back to Windows'
+normal behaviour.
+
+## Notices
+
+Notices appear at the top of the window, the newest first. A blue one is
+information, and goes away after 10 seconds with the window open. Yellow
+(warning) and red (error) ones stay until you close them with the cross. **×2**
+means that it happened twice. The window keeps three at most: when there are
+more, the least serious go first. The log has all of them.
+
+The blue ones also appear as a Windows notification. So do the red ones while
+the window is closed to the tray, once each until you open it. Notifications
+never show IP addresses.
+
+| Notice | Meaning |
+|---|---|
+| *program: connection unavailable, using default connection* or *program: its connection is missing…* | None of the rule's connections can be used now. A missing one is no longer on this PC. The program's new connections use Windows' default connection until one is back. |
+| *connection back, program using it again* | The connection is back, and the rule applies again for new connections. |
+| *connection unavailable, everything uses Windows' default connection* | In Anti-cheat mode: the connection you chose is gone. It is used again when it is back. |
+| *Couldn't change which connection everything uses…* | In Anti-cheat mode: the notice says why, for example a VPN. Windows' default connection is used. |
+| *Couldn't start routing…* | Your rules don't apply. The notice says why, for example that the driver files are missing. Fix that and restart Wirefork. |
+| *Routing stopped after an internal error…* or *…repeated internal errors…* | Wirefork found a problem in its own packet handling and stepped aside, so your internet keeps working. Restart Wirefork to use your rules again. Saving a changed rule also tries again, but not after three failures in a short time. Details are in the log. |
+| *Couldn't update routing for a changed connection…* | After a connection changed, Wirefork couldn't update its packet filters. Programs with a rule may fail to connect until it succeeds. Wirefork keeps retrying; programs without a rule are not affected. If it persists, quit and restart Wirefork. |
+| *Routing updated for the changed connections* | The update that failed before has worked. |
+| *Settings file was invalid…* or *Could not read the settings file…* | Wirefork started with no rules. Your old `config.toml` was copied to `config.toml.bad-<time>`. If that wasn't possible, it is copied before your next change is saved, and nothing is saved until that works or the file is gone. |
+| *Wirefork will start elevated at logon from…* | See [Start with Windows](#start-with-windows). |
+
+## Safety
+
+Wirefork is built so that a problem in Wirefork never takes your internet
+down:
+
+- If any part of its packet handling stops, crashes or is stuck for more than
+  about a second, Wirefork stops intercepting traffic. Everything then flows
+  normally, without rules, and you get a notice.
+- Quitting Wirefork, or a crash, has the same effect: all traffic goes back to
+  normal. Closing the window does not quit; see [Tray icon](#tray-icon).
+- In [Anti-cheat mode](#anti-cheat-mode), quitting does the same. After a crash
+  everything stays on the connection you chose until you start Wirefork again or
+  restart the PC.
+
+## Limits
+
+- **No true bonding.** A single download stream can't go faster than the one
+  connection it is on. Combined helps programs that open many streams at once.
+- **Per program only.** Wirefork can't route by website, port or user.
+- **IPv6** is rerouted when the target connection has a global IPv6 address.
+  Otherwise that program's IPv6 traffic uses the default connection.
+- Very short connections may wait up to 15 ms the first time, while Wirefork
+  decides where they go.
+
+## Files
+
+| What | Where |
+|---|---|
+| Settings (rules, autostart) | `%APPDATA%\Wirefork\config.toml` |
+| Routes made in Anti-cheat mode, to clean up after a crash | `%APPDATA%\Wirefork\routes.txt` |
+| Phone data used this month | `%APPDATA%\Wirefork\usage.toml` |
+| Log (for troubleshooting) | `%APPDATA%\Wirefork\wirefork.log` (kept under about 5 MB; the previous one is `wirefork.log.1`) |
+| Autostart | Windows Task Scheduler task named `Wirefork` |
+
+## Uninstalling
+
+1. Turn off **Start with Windows**, or run `schtasks /Delete /TN Wirefork /F` as
+   administrator.
+2. Quit Wirefork from the tray.
+3. Delete the Wirefork folder and `%APPDATA%\Wirefork`.
+
+The WinDivert driver unloads by itself at the next restart.
