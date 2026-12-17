@@ -17,6 +17,7 @@ pub mod engine;
 pub mod flow;
 pub mod links;
 pub mod logging;
+pub mod meter;
 pub mod net;
 pub mod packet;
 pub mod picker;

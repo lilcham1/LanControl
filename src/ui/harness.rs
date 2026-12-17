@@ -10,6 +10,7 @@ use crate::ui::model::{Severity, SpeedHistory, Status};
 use crate::ui::notices::Notices;
 use crate::ui::theme;
 use crate::ui::views::{UiAction, ViewState, WindowState, main_window};
+use crate::usage::AppUse;
 use eframe::egui::{self, Event, Key, PointerButton, Pos2, RawInput, Rect, Shape, epaint::ClippedShape, pos2};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -60,6 +61,7 @@ pub struct Harness {
     pub icons: IconCache,
     pub status: Status,
     pub phone_used: Option<u64>,
+    pub phone_apps: Vec<AppUse>,
     pub file_dialog: bool,
     pub throughput: HashMap<LinkId, Throughput>,
     pub history: SpeedHistory,
@@ -97,6 +99,7 @@ impl Harness {
             icons: IconCache::with_extractor(|_| None),
             status: Status::RoutingOn,
             phone_used: None,
+            phone_apps: Vec::new(),
             file_dialog: false,
             throughput: HashMap::new(),
             history: SpeedHistory::new(),
@@ -126,6 +129,7 @@ impl Harness {
                 notices: &self.notices,
                 status: self.status,
                 phone_used: self.phone_used,
+                phone_apps: &self.phone_apps,
                 file_dialog: self.file_dialog,
                 version: "1.2.3",
             };

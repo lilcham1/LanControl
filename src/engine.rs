@@ -50,9 +50,11 @@ use crate::divert::socket::{self, SocketEvent};
 use crate::divert::{self, Router, Shared};
 use crate::flow::{FlowTable, Route};
 use crate::links::{self, Link, LinkEvent, LinkId, PinnedV6, Throughput};
+use crate::meter::{Meter, Seen};
 use crate::net::{FiveTuple, Proto};
 use crate::picker::{self, Decision, Picker};
 use crate::procs::ExeCache;
+use crate::usage::is_phone;
 use crate::{deadline, log_error, log_info, log_warn};
 use crossbeam_channel::{Receiver, Sender, never, select, tick, unbounded};
 use std::collections::{HashMap, HashSet};
@@ -79,6 +81,9 @@ pub const FLOWS_WAIT: Duration = Duration::from_millis(1500);
 /// on a stale tuple, a finished close), so a late event can never find the
 /// entry gone and redirect a live flow.
 pub const LATE_EVENT: Duration = Duration::from_secs(1);
+/// The same for the count of phone data per program, where it is only a
+/// matter of which connection some bytes count for.
+const COUNT_WAIT: Duration = Duration::from_millis(50);
 /// Longest the engine waits for the link monitor thread on quit.
 const MONITOR_JOIN: Duration = Duration::from_secs(3);
 
@@ -91,6 +96,9 @@ pub const FAIL_OPEN_TEXT: &str =
 pub enum UiEvent {
     Links(Vec<Link>),
     Throughput(HashMap<LinkId, Throughput>),
+    /// Bytes each program sent and received over phones in the last second.
+    /// Comes every second while there is a phone.
+    PhoneApps(HashMap<PathBuf, u64>),
     Notice(String),
     Error(String),
     /// Sent once at engine start, then only when it changes.
@@ -557,6 +565,46 @@ impl EngineCore {
         self.counters.accepted += 1;
     }
 
+    /// How much each program used of phone data, of what was `seen`. `exe`
+    /// gives the program of a process. Programs that are gone already, and
+    /// Windows itself, are left out.
+    pub fn phone_apps(
+        &self,
+        seen: HashMap<Seen, u64>,
+        mut exe: impl FnMut(u32) -> Option<PathBuf>,
+    ) -> HashMap<PathBuf, u64> {
+        // The programs are looked up after the table is free again.
+        let mut pids: HashMap<u32, u64> = HashMap::new();
+        {
+            let flows = lock_flows(&self.shared, COUNT_WAIT);
+            for (seen, bytes) in seen {
+                let [a, b] = seen.ends;
+                let own = |end: SocketAddr| self.links.iter().find(|l| l.has_addr(end.ip()));
+                let Some((local, remote, link)) =
+                    own(a).map(|l| (a, b, l)).or_else(|| own(b).map(|l| (b, a, l)))
+                else {
+                    continue;
+                };
+                let tuple = FiveTuple { proto: seen.proto, local, remote };
+                let link = match flows.as_ref().and_then(|f| f.route(&tuple)) {
+                    Some(Route::Redirect { link, .. }) => self.links.iter().find(|l| l.id == *link),
+                    _ => Some(link),
+                };
+                if link.is_some_and(is_phone) {
+                    *pids.entry(seen.pid).or_insert(0) += bytes;
+                }
+            }
+            drop(flows);
+        }
+        let mut apps = HashMap::new();
+        for (pid, bytes) in pids {
+            if let Some(path) = exe(pid) {
+                *apps.entry(path).or_insert(0) += bytes;
+            }
+        }
+        apps
+    }
+
     /// New link list: retires flows on vanished addresses and links, stores
     /// the list, and returns the UI events (back-notices, then `Links`).
     pub fn on_links(&mut self, links: Vec<Link>) -> Vec<UiEvent> {
@@ -935,6 +983,35 @@ impl Routing {
     }
 }
 
+/// Counts phone data per program while there is a phone.
+#[derive(Default)]
+struct PhoneMeter {
+    meter: Option<Meter>,
+    /// It could not start: not tried again until the phone is back.
+    failed: bool,
+}
+
+impl PhoneMeter {
+    fn poll(&mut self, core: &EngineCore, exes: &mut ExeCache, send: &dyn Fn(UiEvent)) {
+        if !core.links().iter().any(|l| l.up && is_phone(l)) {
+            *self = PhoneMeter::default();
+            return;
+        }
+        if self.meter.is_none() && !self.failed {
+            match Meter::start() {
+                Ok(meter) => self.meter = Some(meter),
+                Err(e) => {
+                    log_warn!("phone data per program is not counted: {e}");
+                    self.failed = true;
+                }
+            }
+        }
+        if let Some(meter) = &self.meter {
+            send(UiEvent::PhoneApps(core.phone_apps(meter.take(), |pid| exes.get(pid))));
+        }
+    }
+}
+
 /// How traffic is routed: with the driver, or, in Anti-cheat mode, without.
 struct Mode {
     /// Some in Anti-cheat mode.
@@ -1058,6 +1135,7 @@ fn run(config: Config, ui_tx: Sender<UiEvent>, cmd_rx: Receiver<Command>) {
     let mut routing = Routing::new(sock_tx);
     let mut mode = Mode::new();
     mode.apply(&mut core, &mut routing, send);
+    let mut phone_meter = PhoneMeter::default();
     let ticker = tick(TICK);
     let mut next_stats = Instant::now() + STATS_EVERY;
     let mut last_counters = Counters::default();
@@ -1137,6 +1215,7 @@ fn run(config: Config, ui_tx: Sender<UiEvent>, cmd_rx: Receiver<Command>) {
                     }
                 }
                 core.on_tick(Instant::now());
+                phone_meter.poll(&core, &mut exes, send);
                 if routing.filters_failed {
                     routing.update_filters(&mut core, send);
                 }
@@ -1154,6 +1233,7 @@ fn run(config: Config, ui_tx: Sender<UiEvent>, cmd_rx: Receiver<Command>) {
 
     // Gives Windows its own routes back.
     drop(mode);
+    drop(phone_meter);
     if let Some(r) = routing.router.take() {
         r.log_stats();
         r.stop();
@@ -2337,6 +2417,41 @@ mod tests {
         assert!(!routing.check_health(&mut c, &send), "reported once");
         release.send(()).unwrap();
         holder.join().unwrap();
+    }
+
+    #[test]
+    fn phone_data_counts_for_the_program_whose_connection_goes_over_the_phone() {
+        let mut c = core(cfg_game_to_tether(), vec![wifi(), tether(true)]);
+        c.on_socket_event(tcp("192.168.1.20:50000"), game(), Instant::now());
+        assert!(c.has_redirects());
+        let phone = tether(true).v4.unwrap().to_string();
+        let remote = tcp("192.168.1.20:50000").tuple.remote;
+        let seen = |pid, local: String, flip: bool| {
+            let mut ends = [local.parse().unwrap(), remote];
+            if flip {
+                ends.reverse();
+            }
+            Seen { pid, proto: Proto::Tcp, ends }
+        };
+        let counted = HashMap::from([
+            // Redirected to the phone; received and sent.
+            (seen(1, "192.168.1.20:50000".into(), false), 10),
+            (seen(1, "192.168.1.20:50000".into(), true), 5),
+            // Not redirected.
+            (seen(1, "192.168.1.20:50001".into(), false), 100),
+            // Uses the phone by itself; two processes of one program.
+            (seen(2, format!("{phone}:7"), true), 3),
+            (seen(3, format!("{phone}:8"), true), 4),
+            // Not a connection of this PC; a process that is gone.
+            (seen(2, "10.9.9.9:7".into(), true), 1000),
+            (seen(4, format!("{phone}:9"), true), 1000),
+        ]);
+        let apps = c.phone_apps(counted, |pid| match pid {
+            1 => game(),
+            2 | 3 => Some(r"C:\b\browser.exe".into()),
+            _ => None,
+        });
+        assert_eq!(apps, HashMap::from([(game().unwrap(), 15), (r"C:\b\browser.exe".into(), 7)]));
     }
 
     #[test]

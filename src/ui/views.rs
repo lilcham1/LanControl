@@ -15,6 +15,7 @@ use crate::ui::logo;
 use crate::ui::model::{RemoveQuestion, SpeedHistory, Status};
 use crate::ui::notices::{NoticeId, Notices, banner};
 use crate::ui::phone::{PhoneDraft, phone_data};
+use crate::usage::AppUse;
 use crate::ui::panel::{EditorPanel, PanelAction, editor_panel};
 use crate::ui::rules::rules;
 use crate::ui::theme::{self, Palette};
@@ -37,6 +38,8 @@ pub struct ViewState<'a> {
     pub status: Status,
     /// Bytes of phone data used this month, if that is of interest.
     pub phone_used: Option<u64>,
+    /// What used it, most first. Only needed while [`WindowState::phone_apps`].
+    pub phone_apps: &'a [AppUse],
     /// A "Browse…" dialog is open, perhaps from a panel that was closed.
     pub file_dialog: bool,
     pub version: &'a str,
@@ -54,6 +57,8 @@ pub struct WindowState {
     pub asks_mode: bool,
     /// The open settings for phone data.
     pub phone: Option<PhoneDraft>,
+    /// The list of programs that used phone data is open.
+    pub phone_apps: bool,
     /// Sees the input before egui does: see [`filter_input`](Self::filter_input).
     pub(super) input: InputGuard,
     open: bool,
@@ -93,6 +98,7 @@ impl WindowState {
             question: self.confirm_delete.at(),
             mode: (config.anticheat_mode, self.asks_mode),
             phone: self.phone.is_some(),
+            phone_apps: self.phone_apps,
             rules: config.rules.len(),
             notices: notices.items().iter().map(|n| n.id()).collect(),
         }
@@ -208,7 +214,7 @@ pub fn main_window(ui: &mut Ui, s: &ViewState, icons: &mut IconCache, w: &mut Wi
                 mode_card(ui, s, w, &p, &mut out);
                 section(ui, "CONNECTIONS", &p, |ui| address_button(ui, &mut w.addresses, &p));
                 connections(ui, s, w.addresses, &p);
-                phone_data(ui, s, w, &p, &mut out);
+                phone_data(ui, s, icons, w, &p, &mut out);
                 ui.add_space(SECTION_GAP - ui.spacing().item_spacing.y);
                 section(ui, "RULES", &p, |ui| {
                     // The empty state has its own, bigger button.

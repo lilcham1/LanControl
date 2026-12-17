@@ -1,16 +1,31 @@
-//! The strip below the connections that shows the phone data used, and lets
-//! the user set when to warn.
+//! The strip below the connections that shows the phone data used and by
+//! which programs, and lets the user set when to warn.
 
 use crate::config::Config;
 use crate::links::LinkKind;
-use crate::ui::icons::{glyph_for, paint_glyph};
+use crate::ui::icons::{IconCache, glyph_for, paint_glyph};
+use crate::ui::model::fmt_mbps;
 use crate::ui::theme::Palette;
 use crate::ui::views::{FocusOn, UiAction, ViewState, WindowState};
-use crate::ui::widgets::{card, follow_focus, name_text, primary_button, quiet_button};
-use crate::usage::{GB, LAST_START_DAY, fmt_gb};
-use eframe::egui::{Align, Button, DragValue, Key, Layout, Modifiers, Rect, Response, RichText, Sense, Ui, Vec2, vec2};
+use crate::ui::widgets::{card, elided, follow_focus, name_text, primary_button, program_icon, quiet_button};
+use crate::usage::{AppUse, GB, LAST_START_DAY, fmt_amount, fmt_gb};
+use eframe::egui::{
+    Align, Button, DragValue, Key, Layout, Modifiers, Rect, Response, RichText, Role, Sense, TextStyle, Ui, Vec2, WidgetInfo, pos2,
+    vec2,
+};
 
 const BAR: Vec2 = vec2(120.0, 6.0);
+/// Without room for this much of it, the bar is left out.
+const BAR_MIN: f32 = 60.0;
+/// What the two buttons right of it take.
+const BUTTONS: f32 = 210.0;
+/// So many programs are listed; the rest is one line.
+const LISTED: usize = 8;
+const APP_ROW: f32 = 28.0;
+const APP_ICON: f32 = 18.0;
+/// The column of the amounts, and the one of the speeds left of it.
+const AMOUNT: f32 = 84.0;
+const SPEED: f32 = 84.0;
 
 /// The settings while they are being changed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,7 +48,14 @@ impl PhoneDraft {
     }
 }
 
-pub(super) fn phone_data(ui: &mut Ui, s: &ViewState, w: &mut WindowState, p: &Palette, out: &mut Vec<UiAction>) {
+pub(super) fn phone_data(
+    ui: &mut Ui,
+    s: &ViewState,
+    icons: &mut IconCache,
+    w: &mut WindowState,
+    p: &Palette,
+    out: &mut Vec<UiAction>,
+) {
     let Some(used) = s.phone_used else {
         w.phone = None;
         return;
@@ -42,7 +64,14 @@ pub(super) fn phone_data(ui: &mut Ui, s: &ViewState, w: &mut WindowState, p: &Pa
     card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         match w.phone {
-            None => counter(ui, s, used, w, p),
+            None => {
+                let listed = w.phone_apps;
+                counter(ui, s, used, w, p);
+                // As it was when `s` was made.
+                if listed {
+                    apps(ui, s.phone_apps, used, icons, p);
+                }
+            }
             Some(draft) => settings(ui, draft, w, p, out),
         }
     });
@@ -60,12 +89,13 @@ fn counter(ui: &mut Ui, s: &ViewState, used: u64, w: &mut WindowState, p: &Palet
             None => format!("{} GB", fmt_gb(used)),
         };
         ui.label(name_text(text));
-        if let Some(limit) = limit {
+        let bar = BAR.x.min(ui.available_width() - BUTTONS);
+        if let Some(limit) = limit.filter(|_| bar >= BAR_MIN) {
             let part = used as f64 / (f64::from(limit.max(1)) * GB as f64);
             let color = if part >= 1.0 { p.error } else if part >= 0.8 { p.warn } else { p.accent };
-            let (bar, _) = ui.allocate_exact_size(BAR, Sense::hover());
+            let (bar, _) = ui.allocate_exact_size(vec2(bar, BAR.y), Sense::hover());
             ui.painter().rect_filled(bar, BAR.y / 2.0, p.border);
-            let filled = Rect::from_min_size(bar.min, vec2(BAR.x * part.min(1.0) as f32, BAR.y));
+            let filled = Rect::from_min_size(bar.min, vec2(bar.width() * part.min(1.0) as f32, BAR.y));
             ui.painter().rect_filled(filled, BAR.y / 2.0, color);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -78,8 +108,65 @@ fn counter(ui: &mut Ui, s: &ViewState, used: u64, w: &mut WindowState, p: &Palet
                 w.phone = Some(PhoneDraft::new(used, s.config));
                 w.focus = Some(FocusOn::PhoneLimit);
             }
+            let button = quiet_button(ui, if w.phone_apps { "Hide apps" } else { "Show apps" }, p);
+            follow_focus(&button);
+            if button.on_hover_text("What used the phone data").clicked() {
+                w.phone_apps = !w.phone_apps;
+            }
         });
     });
+}
+
+/// The programs that used most, and how fast they go now.
+fn apps(ui: &mut Ui, apps: &[AppUse], used: u64, icons: &mut IconCache, p: &Palette) {
+    ui.separator();
+    if apps.is_empty() {
+        let text = "Nothing counted per app yet. LanControl counts this while it runs and a phone is connected.";
+        ui.label(RichText::new(text).color(p.text_muted));
+        ui.add_space(4.0);
+        return;
+    }
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let listed = &apps[..apps.len().min(LISTED)];
+    for app in listed {
+        let icon = |ui: &Ui, row: Rect, at: Rect, icons: &mut IconCache| {
+            let icon = if ui.is_rect_visible(row) { icons.get(ui.ctx(), &app.path) } else { None };
+            program_icon(ui.painter(), at, icon, p);
+        };
+        let resp = app_row(ui, &app.name, app.bytes, app.bps, p, |ui, row, at| icon(ui, row, at, icons));
+        resp.on_hover_text(app.path.display().to_string());
+    }
+    let rest = used.saturating_sub(listed.iter().map(|a| a.bytes).sum());
+    if rest >= 1_000_000 {
+        let bps = apps[listed.len()..].iter().map(|a| a.bps).sum();
+        app_row(ui, "Everything else", rest, bps, p, |_, _, _| {}).on_hover_text(
+            "Other apps, Windows itself, and what was used while LanControl was closed or before it counted per app",
+        );
+    }
+    ui.add_space(4.0);
+}
+
+fn app_row(ui: &mut Ui, name: &str, bytes: u64, bps: u64, p: &Palette, icon: impl FnOnce(&Ui, Rect, Rect)) -> Response {
+    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), APP_ROW), Sense::hover());
+    let y = row.center().y;
+    icon(ui, row, Rect::from_center_size(pos2(row.left() + APP_ICON / 2.0, y), Vec2::splat(APP_ICON)));
+    let left = row.left() + APP_ICON + 8.0;
+    let font = TextStyle::Body.resolve(ui.style());
+    let amount = fmt_amount(bytes);
+    let mut right = row.right();
+    let mut put = |text: &str, color, width: f32| {
+        let text = elided(ui, text, font.clone(), color, width);
+        ui.painter().galley(pos2(right - text.size().x, y - text.size().y / 2.0), text, color);
+        right -= width;
+    };
+    put(&amount, p.text, AMOUNT);
+    let speed = if bps > 0 { format!("{} Mbps", fmt_mbps(bps)) } else { String::new() };
+    put(&speed, p.ok, SPEED);
+    let text = elided(ui, name, font.clone(), p.text, right - left - 8.0);
+    ui.painter().galley(pos2(left, y - text.size().y / 2.0), text, p.text);
+    let now = if bps > 0 { format!(", now {speed}") } else { String::new() };
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{name}: {amount}{now}")));
+    resp
 }
 
 fn settings(ui: &mut Ui, mut draft: PhoneDraft, w: &mut WindowState, p: &Palette, out: &mut Vec<UiAction>) {
@@ -177,6 +264,30 @@ mod tests {
     }
 
     #[test]
+    fn the_programs_are_listed_on_request() {
+        let mut h = window();
+        let app = |n: u64| AppUse { name: format!("app{n}.exe"), path: format!("{n}").into(), bytes: (20 - n) * 10_000_000, bps: 0 };
+        h.phone_apps = (1..=10).map(app).collect();
+        h.phone_apps[0].bps = 3_400_000;
+        assert!(h.places("app1.exe").is_empty());
+        assert_eq!(h.click("Show apps", 0), []);
+        for text in ["app1.exe", "190 MB", "3.4 Mbps", "app8.exe", "Everything else"] {
+            assert_eq!(h.places(text).len(), 1, "{text}");
+        }
+        // 3290 MB less 190 + 180 + … + 120.
+        assert!(h.places("app9.exe").is_empty() && h.places("2.0 GB").len() == 1);
+        h.node("app1.exe: 190 MB, now 3.4 Mbps");
+        h.size = WINDOW_MIN_SIZE;
+        assert!(h.places("app1.exe")[0].right() < h.places("3.4 Mbps")[0].left());
+        assert!(h.places("190 MB")[0].right() <= h.size[0] - 16.0);
+        h.click("Hide apps", 0);
+        assert!(h.places("app1.exe").is_empty());
+        h.phone_apps.clear();
+        h.click("Show apps", 0);
+        assert!(h.texts().iter().any(|(t, _)| t.starts_with("Nothing counted per app yet")));
+    }
+
+    #[test]
     fn cancel_and_escape_change_nothing() {
         let mut h = window();
         h.click("Set limit", 0);
@@ -209,7 +320,7 @@ mod tests {
         h.size = WINDOW_MIN_SIZE;
         h.config.phone_limit_gb = Some(100_000);
         let right = h.node("Change limit").right();
-        assert!(right <= h.size[0] - 16.0 && h.places("3.2 of 100000 GB")[0].right() < h.node("Change limit").left());
+        assert!(right <= h.size[0] - 16.0 && h.places("3.2 of 100000 GB")[0].right() < h.node("Show apps").left());
         h.click("Change limit", 0);
         for (name, rect) in h.nodes() {
             assert!(rect.right() <= h.size[0], "{name}: {rect:?}");

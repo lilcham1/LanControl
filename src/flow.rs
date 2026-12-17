@@ -133,6 +133,12 @@ impl FlowTable {
         Some(&e.route)
     }
 
+    /// Like [`lookup_outbound`](Self::lookup_outbound), without counting as
+    /// traffic of the flow.
+    pub fn route(&self, key: &FiveTuple) -> Option<&Route> {
+        self.flows.get(key).map(|e| &e.route)
+    }
+
     /// `seen.local` is the rewritten address; returns the original key.
     pub fn lookup_inbound(&mut self, seen: &FiveTuple, now: Instant) -> Option<FiveTuple> {
         let orig = *self.inbound.get(&(seen.proto, seen.local, seen.remote))?;

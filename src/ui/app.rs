@@ -151,6 +151,9 @@ impl LanControlApp {
                     let live: Vec<LinkId> = l.iter().map(|l| l.id.clone()).collect();
                     self.history.forget_missing(&live);
                     self.links = l;
+                    if !self.links.iter().any(|l| l.up && usage::is_phone(l)) {
+                        self.usage.stop_apps();
+                    }
                     self.hues.assign(&self.links, &self.config);
                 }
                 UiEvent::Throughput(t) => {
@@ -158,6 +161,7 @@ impl LanControlApp {
                     self.count_phone_data(&t);
                     self.throughput = t;
                 }
+                UiEvent::PhoneApps(apps) => self.usage.count_apps(apps),
                 UiEvent::Notice(n) => self.report(n, Severity::Info),
                 UiEvent::Error(e) => self.report(e, Severity::Error),
                 UiEvent::Routing(state) => self.routing = Some(state),
@@ -530,7 +534,9 @@ impl eframe::App for LanControlApp {
         let ctx = ui.ctx().clone();
         self.poll_browsing();
         self.poll_looking();
+        let phone_apps = if self.window.phone_apps { self.usage.apps(&self.config) } else { Vec::new() };
         let state = ViewState {
+            phone_apps: &phone_apps,
             links: &self.links,
             throughput: &self.throughput,
             history: &self.history,

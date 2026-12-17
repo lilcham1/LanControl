@@ -21,6 +21,8 @@ pub(super) struct Scene {
     pub mode: (bool, bool),
     /// The settings for phone data are open.
     pub phone: bool,
+    /// The list of programs that used phone data is open.
+    pub phone_apps: bool,
     pub rules: usize,
     pub notices: Vec<NoticeId>,
 }

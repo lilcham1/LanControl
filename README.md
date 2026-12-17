@@ -7,7 +7,7 @@
 - **Rules per game or app.** Pick a game from the list, pick a connection. The rule covers the whole game folder.
 - **Combine connections.** Let one program spread its connections over several.
 - **Anti-cheat mode.** Routes without a network driver, for games that may not accept one.
-- **Phone data counter.** See what you used this month, and get a warning before you reach your limit.
+- **Phone data counter.** See what you used this month and which apps used it, and get a warning before you reach your limit.
 - **Steps aside if it fails.** If its packet handling stops, traffic goes back to normal.
 - **No account, no server, no tracking.** Everything stays on your PC.
 

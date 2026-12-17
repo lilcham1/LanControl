@@ -172,10 +172,15 @@ impl Config {
     /// closely, or the first of several. `None` if that one is paused: a
     /// wider rule must not take over then.
     pub fn rule_for(&self, exe: &Path) -> Option<&Rule> {
+        self.closest_rule(exe).filter(|r| !r.paused)
+    }
+
+    /// Like [`rule_for`](Self::rule_for), also if the rule is paused.
+    pub fn closest_rule(&self, exe: &Path) -> Option<&Rule> {
         let exe = normalize_path(exe);
         let fits = self.rules.iter().filter_map(|r| Some((r.fit(&exe)?, r)));
         let closest = fits.reduce(|best, r| if r.0 > best.0 { r } else { best });
-        closest.map(|(_, r)| r).filter(|r| !r.paused)
+        closest.map(|(_, r)| r)
     }
 }
 

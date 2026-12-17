@@ -5,10 +5,11 @@
 //! closed is added at the next start. For a phone's Wi-Fi hotspot that is not
 //! possible: the same adapter is also used at home.
 
-use crate::config::write_atomic;
+use crate::config::{Config, write_atomic};
 use crate::links::{Link, LinkId, LinkKind, Throughput};
-use crate::{log_error, log_warn};
+use crate::{log_error, log_warn, winupdate};
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,9 @@ pub const GB: u64 = 1_000_000_000;
 const EARLY: u8 = 80;
 /// The month can start on the 1st to this day, which every month has.
 pub const LAST_START_DAY: u8 = 28;
+
+/// A program that goes slower counts as doing nothing.
+const MIN_BPS: u64 = 20_000;
 
 /// A day: year, month and day.
 pub type Date = (u16, u8, u8);
@@ -34,9 +38,39 @@ pub struct Usage {
     warned: u8,
     /// Windows' last count for each tethered phone.
     phones: BTreeMap<String, u64>,
+    /// Bytes of each program this month, by its path. Counted only while
+    /// LanControl runs, and without what belongs to no program, so their sum
+    /// is less than `used`.
+    apps: BTreeMap<String, u64>,
+    /// How fast each program goes now, in bits per second.
+    #[serde(skip)]
+    speeds: HashMap<String, u64>,
     /// Windows' last count for other adapters, in this run only.
     #[serde(skip)]
     others: HashMap<LinkId, u64>,
+}
+
+/// Phone data of one program, or of several that go by one name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppUse {
+    pub name: String,
+    /// Of its program that used most.
+    pub path: PathBuf,
+    pub bytes: u64,
+    /// Now, in bits per second.
+    pub bps: u64,
+}
+
+/// What a program is called in the list: like its rule, if it has one.
+fn app_name(path: &Path, config: &Config) -> String {
+    if let Some(rule) = config.closest_rule(path) {
+        return rule.label();
+    }
+    if winupdate::is_program(path) {
+        return winupdate::NAME.into();
+    }
+    let file = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    if file.eq_ignore_ascii_case("svchost.exe") { "Windows services".into() } else { file }
 }
 
 /// Whether what goes over `link` is phone data: a tethered phone, or an
@@ -95,7 +129,7 @@ impl Usage {
     /// Whether the two would be saved alike.
     pub fn same_file(&self, other: &Usage) -> bool {
         let saved = |u: &Usage| (u.month, u.used, u.warned);
-        saved(self) == saved(other) && self.phones == other.phones
+        saved(self) == saved(other) && self.phones == other.phones && self.apps == other.apps
     }
 
     /// Bytes used this month.
@@ -108,6 +142,7 @@ impl Usage {
         let month = month(date, start_day);
         if self.month != month {
             (self.month, self.used, self.warned) = (month, 0, 0);
+            self.apps.clear();
         }
         for link in links {
             let Some(total) = counts.get(&link.id).map(|t| t.total_bytes) else { continue };
@@ -126,6 +161,43 @@ impl Usage {
                 self.used = self.used.saturating_add(new);
             }
         }
+    }
+
+    /// Takes in what each program used in one second.
+    pub fn count_apps(&mut self, apps: HashMap<PathBuf, u64>) {
+        // Evens out what comes in bursts; what stopped fades within seconds.
+        self.speeds.values_mut().for_each(|bps| *bps /= 2);
+        for (path, bytes) in apps {
+            let path = path.to_string_lossy().into_owned();
+            *self.speeds.entry(path.clone()).or_insert(0) += bytes.saturating_mul(8) / 2;
+            let used = self.apps.entry(path).or_insert(0);
+            *used = used.saturating_add(bytes);
+        }
+        self.speeds.retain(|_, bps| *bps >= MIN_BPS);
+    }
+
+    /// No phone is connected.
+    pub fn stop_apps(&mut self) {
+        self.speeds.clear();
+    }
+
+    /// The programs that used phone data this month, most first.
+    pub fn apps(&self, config: &Config) -> Vec<AppUse> {
+        let mut most_first: Vec<_> = self.apps.iter().collect();
+        most_first.sort_by_key(|(_, bytes)| Reverse(**bytes));
+        let mut list: Vec<AppUse> = Vec::new();
+        let mut places = HashMap::new();
+        for (path, &bytes) in most_first {
+            let bps = self.speeds.get(path).copied().unwrap_or(0);
+            let name = app_name(Path::new(path), config);
+            let at = *places.entry(name.to_lowercase()).or_insert(list.len());
+            match list.get_mut(at) {
+                Some(app) => (app.bytes, app.bps) = (app.bytes.saturating_add(bytes), app.bps + bps),
+                None => list.push(AppUse { name, path: path.into(), bytes, bps }),
+            }
+        }
+        list.sort_by_key(|a| Reverse(a.bytes));
+        list
     }
 
     /// Whether the window shows the counter.
@@ -163,6 +235,15 @@ impl Usage {
     }
 }
 
+/// "3.2 GB", or "320 MB" if it is less than one, never rounded up.
+pub fn fmt_amount(bytes: u64) -> String {
+    match bytes {
+        GB.. => format!("{} GB", fmt_gb(bytes)),
+        1_000_000.. => format!("{} MB", bytes / 1_000_000),
+        _ => "under 1 MB".into(),
+    }
+}
+
 /// Gigabytes with one decimal ("3.2"), never rounded up.
 pub fn fmt_gb(bytes: u64) -> String {
     let tenths = bytes / (GB / 10);
@@ -172,6 +253,7 @@ pub fn fmt_gb(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Rule, Target};
 
     const DAY: Date = (2026, 12, 17);
 
@@ -286,6 +368,50 @@ mod tests {
         assert!(u.warning(Some(10)).is_some());
         u.set_up(Some(GB), DAY, 1);
         assert_eq!((u.used(), u.warning(Some(10))), (GB, None));
+    }
+
+    #[test]
+    fn programs_are_counted_saved_and_begin_at_0_each_month() {
+        let use_of = |list: &[(&str, u64)]| list.iter().map(|(p, b)| (PathBuf::from(p), *b)).collect::<HashMap<_, _>>();
+        let mut u = Usage::default();
+        count(&mut u, &phone(), 0, DAY);
+        u.count_apps(use_of(&[(r"C:\b\brave.exe", 2_000_000), (r"C:\g\a.exe", 900_000), (r"C:\g\x\b.exe", 1_500_000)]));
+        u.count_apps(use_of(&[(r"C:\b\brave.exe", 2_000_000)]));
+        let mut rule = Rule::new(r"C:\g\a.exe", Target::Link(LinkId("x".into())));
+        (rule.name, rule.folder, rule.paused) = (Some("Game".into()), Some(r"C:\g".into()), true);
+        let config = Config { rules: vec![rule], ..Default::default() };
+        let list = |u: &Usage| u.apps(&config).into_iter().map(|a| (a.name, a.bytes, a.bps)).collect::<Vec<_>>();
+        assert_eq!(list(&u), [("brave.exe".into(), 4_000_000, 12_000_000), ("Game".into(), 2_400_000, 4_800_000)]);
+        for _ in 0..20 {
+            u.count_apps(HashMap::new());
+        }
+        assert!(list(&u).iter().all(|a| a.2 == 0), "nothing goes on now");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.toml");
+        u.save(&path).unwrap();
+        let saved = Usage::load(&path);
+        assert!(saved.same_file(&u) && list(&saved) == list(&u));
+        count(&mut u, &phone(), 0, (2027, 1, 1));
+        assert!(u.apps(&config).is_empty() && !saved.same_file(&u));
+    }
+
+    #[test]
+    fn windows_parts_have_names() {
+        let name = |p: &Path| app_name(p, &Config::default());
+        assert_eq!(name(&winupdate::program().unwrap()), winupdate::NAME);
+        assert_eq!(name(Path::new(r"C:\Windows\System32\svchost.exe")), "Windows services");
+    }
+
+    #[test]
+    fn amounts_have_a_fitting_unit() {
+        assert_eq!([0, 999_999, 1_000_000, 999_999_999, 3_290_000_000].map(fmt_amount), [
+            "under 1 MB",
+            "under 1 MB",
+            "1 MB",
+            "999 MB",
+            "3.2 GB"
+        ]);
     }
 
     #[test]

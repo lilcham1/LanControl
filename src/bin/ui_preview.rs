@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! ui_preview [--dark | --light] [--empty] [--notices] [--many] [--down-rule]
-//!            [--long] [--demo] [--zoom 2] [--paused] [--anticheat] [--ask] [--phone] [--confirm] [--show-ip] [--glyphs] [--scroll]
+//!            [--long] [--demo] [--zoom 2] [--paused] [--anticheat] [--ask] [--phone] [--apps] [--confirm] [--show-ip] [--glyphs] [--scroll]
 //!            [--editor | --edit N] [--search TEXT] [--program NAME] [--pick N]...
 //!            [--size 760x520] [--renderer glow|wgpu|no-glow]
 //!            [--screenshot out.png]
@@ -50,6 +50,7 @@ use lancontrol::ui::model::{self, Severity, SpeedHistory, Status};
 use lancontrol::ui::notices::Notices;
 use lancontrol::ui::start;
 use lancontrol::ui::phone::PhoneDraft;
+use lancontrol::usage::AppUse;
 use lancontrol::ui::views::{self, UiAction, ViewState, WindowState};
 use lancontrol::ui::theme;
 use std::collections::HashMap;
@@ -60,7 +61,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "ui_preview [--dark | --light] [--empty] [--notices] [--many] [--down-rule] \
-                     [--long] [--demo] [--zoom N] [--paused] [--anticheat] [--ask] [--phone] [--confirm] [--show-ip] [--glyphs] [--scroll] [--size WxH] \
+                     [--long] [--demo] [--zoom N] [--paused] [--anticheat] [--ask] [--phone] [--apps] [--confirm] [--show-ip] [--glyphs] [--scroll] [--size WxH] \
                      [--editor | --edit N] [--search TEXT] [--program NAME] [--pick N]... \
                      [--renderer glow|wgpu|no-glow] [--screenshot FILE.png] | --icon FILE.ico";
 /// Frames drawn before the screenshot: fonts and layout settle.
@@ -101,6 +102,7 @@ struct Args {
     anticheat: bool,
     ask: bool,
     phone: bool,
+    apps: bool,
     confirm: bool,
     show_ip: bool,
     glyphs: bool,
@@ -141,6 +143,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--anticheat" => out.anticheat = true,
             "--ask" => out.ask = true,
             "--phone" => out.phone = true,
+            "--apps" => out.apps = true,
             "--confirm" => out.confirm = true,
             "--show-ip" => out.show_ip = true,
             "--glyphs" => out.glyphs = true,
@@ -342,6 +345,23 @@ fn throughput(second: u64) -> HashMap<LinkId, Throughput> {
         .collect()
 }
 
+/// Made-up phone data of programs that many PCs have.
+fn phone_apps() -> Vec<AppUse> {
+    let app = |name: &str, path: &str, mb: u64, kbps: u64| AppUse {
+        name: name.into(),
+        path: path.into(),
+        bytes: mb * 1_000_000,
+        bps: kbps * 1000,
+    };
+    vec![
+        app("Steam", r"C:\Program Files (x86)\Steam\steam.exe", 9240, 11_900),
+        app("msedge.exe", r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", 3180, 1400),
+        app("Dota 2", r"C:\Games\dota2.exe", 1120, 300),
+        app("Windows Update and Store", r"C:\Windows\System32\wuaueng.dll", 860, 0),
+        app("explorer.exe", r"C:\Windows\explorer.exe", 12, 0),
+    ]
+}
+
 // ---- the window ----
 
 struct Preview {
@@ -404,6 +424,7 @@ impl Preview {
         if args.phone {
             p.window.phone = Some(PhoneDraft::new(p.phone_used.unwrap_or(0), &p.config));
         }
+        p.window.phone_apps = args.apps;
         if args.show_ip {
             p.window.addresses.toggle();
         }
@@ -540,6 +561,7 @@ impl eframe::App for Preview {
             notices: &self.notices,
             status: self.status,
             phone_used: self.phone_used,
+            phone_apps: &phone_apps(),
             file_dialog: false,
             version: env!("CARGO_PKG_VERSION"),
         };

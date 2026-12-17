@@ -64,6 +64,12 @@ over it this month. Click **Set limit** to be warned at 80% and at 100% of a
 limit, also with a Windows notification. LanControl only warns; it does not stop
 the data.
 
+Click **Show apps** to see which programs used it, most first, and how fast each
+one goes now (download and upload together). LanControl counts this only while it
+runs and a phone is connected, also in Anti-cheat mode. **Everything else** is
+the rest of the total: smaller programs, Windows itself, and what was used while
+LanControl was closed or before version 1.3.0.
+
 - Set the day on which your phone plan's month starts.
 - Set **Used so far** to what your phone company says, for example when you
   start in the middle of a month.
@@ -286,7 +292,7 @@ down:
 |---|---|
 | Settings (rules, autostart) | `%APPDATA%\LanControl\config.toml` |
 | Routes made in Anti-cheat mode, to clean up after a crash | `%APPDATA%\LanControl\routes.txt` |
-| Phone data used this month | `%APPDATA%\LanControl\usage.toml` |
+| Phone data used this month, also by each program | `%APPDATA%\LanControl\usage.toml` |
 | Log (for troubleshooting) | `%APPDATA%\LanControl\lancontrol.log` (kept under about 5 MB; the previous one is `lancontrol.log.1`) |
 | Autostart | Windows Task Scheduler task named `LanControl` |
 
