@@ -5,8 +5,18 @@ use crate::flow::{FlowTable, Route};
 use crate::links::LinkId;
 use crate::net::{FiveTuple, Proto};
 use crate::packet::{
-    inbound_tuple, is_tcp_syn, outbound_tuple, rewrite_destination, rewrite_source, tcp_flags,
+    clamp_mss, inbound_tuple, is_tcp_syn, outbound_tuple, rewrite_destination, rewrite_source, tcp_flags,
 };
+
+/// Largest TCP segment a moved connection is set up for: small enough for
+/// the networks of phones and most other links (1400 bytes a packet).
+pub const MOVED_MSS_V4: u16 = 1360;
+pub const MOVED_MSS_V6: u16 = 1340;
+
+/// Lowers the MSS of a moved connection's SYN or SYN-ACK.
+fn clamp_moved(pkt: &mut [u8], v6: bool) {
+    clamp_mss(pkt, if v6 { MOVED_MSS_V6 } else { MOVED_MSS_V4 });
+}
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -64,6 +74,9 @@ pub fn classify_outbound(
                 // Never out the default link unchanged (see `Action::Drop`).
                 return Outbound::Known(Action::Drop);
             }
+            if flags.is_some_and(|f| f.syn) {
+                clamp_moved(pkt, key.local.is_ipv6());
+            }
             Action::Send { if_index: if_for(link) }
         }
     };
@@ -102,6 +115,9 @@ pub fn on_inbound(table: &mut FlowTable, pkt: &mut [u8], now: Instant) -> Action
         return Action::Drop;
     }
     if let Some(flags) = tcp_flags(pkt) {
+        if flags.syn {
+            clamp_moved(pkt, orig.local.is_ipv6());
+        }
         table.observe_tcp(&orig, flags, false, now);
     }
     Action::Send { if_index: None }
@@ -872,6 +888,29 @@ mod tests {
             classify_outbound(&mut t, &mut syn, t0 + Duration::from_millis(101), &if_for),
             Outbound::Known(Action::Send { if_index: Some(TETHER_IF) })
         );
+    }
+
+    #[test]
+    fn a_moved_connection_is_set_up_for_smaller_packets() {
+        let t0 = Instant::now();
+        let mut t = FlowTable::new();
+        t.insert(key(Proto::Tcp, "192.168.1.20:50000", "1.1.1.1:443"), redirect(), t0);
+        let syn = TcpFlags { syn: true, ..Default::default() };
+        let mss = |p: &[u8]| u16::from_be_bytes([p[42], p[43]]);
+        let mut out = build_v4_tcp_options(HOME, "1.1.1.1", 50000, 443, syn, &[2, 4, 0x05, 0xB4]);
+        assert_eq!(classify_outbound(&mut t, &mut out, t0, &if_for), Outbound::Known(Action::Send { if_index: Some(TETHER_IF) }));
+        assert_eq!(mss(&out), MOVED_MSS_V4);
+        assert!(checksums_valid(&out));
+        // The answer, so that this PC also sends small ones.
+        let mut back = build_v4_tcp_options("1.1.1.1", TETHER, 443, 50000, syn, &[2, 4, 0x05, 0xB4]);
+        assert_eq!(on_inbound(&mut t, &mut back, t0), Action::Send { if_index: None });
+        assert_eq!(mss(&back), MOVED_MSS_V4);
+        assert!(checksums_valid(&back));
+        // A connection that is not moved keeps its size.
+        let mut own = build_v4_tcp_options(HOME, "1.1.1.1", 50001, 443, syn, &[2, 4, 0x05, 0xB4]);
+        t.insert(key(Proto::Tcp, "192.168.1.20:50001", "1.1.1.1:443"), Route::Default, t0);
+        classify_outbound(&mut t, &mut own, t0, &if_for);
+        assert_eq!(mss(&own), 1460);
     }
 
     #[test]

@@ -610,8 +610,15 @@ impl EngineCore {
     /// none now. Closed, their programs open new ones, which go the right
     /// way: so a rule applies to programs that already run. Not for a rule
     /// without a usable link: a new connection would go the same way.
-    /// `program` gives the program of a process.
-    pub fn misplaced(&self, conns: &[Conn], mut program: impl FnMut(u32) -> Option<PathBuf>) -> Vec<Conn> {
+    /// `program` gives the program of a process. The programs of the rules
+    /// in `respread` (by [`Rule::key`]) just got more than one connection:
+    /// all their connections go, so that they come back spread over them.
+    pub fn misplaced(
+        &self,
+        conns: &[Conn],
+        mut program: impl FnMut(u32) -> Option<PathBuf>,
+        respread: &HashSet<String>,
+    ) -> Vec<Conn> {
         let Some(flows) = lock_flows(&self.shared, COUNT_WAIT) else { return Vec::new() };
         let mut on = Vec::new();
         for c in conns.iter().filter(|c| c.open && !is_system_pid(c.pid) && !self.bypasses(c.remote.ip())) {
@@ -629,6 +636,7 @@ impl EngineCore {
         let mut out = Vec::new();
         for (c, link) in on {
             let rule = program(c.pid).and_then(|p| self.cfg.rule_for(&p).cloned());
+            let spread = rule.as_ref().is_some_and(|r| respread.contains(&r.key()));
             let wanted: Vec<LinkId> = match rule.map(|r| r.target) {
                 Some(Target::Link(id)) => vec![id],
                 Some(Target::Combined { links, .. }) => links,
@@ -636,7 +644,7 @@ impl EngineCore {
                 None => default.iter().cloned().collect(),
             };
             let usable: Vec<&LinkId> = wanted.iter().filter(|id| usable(id)).collect();
-            if !usable.is_empty() && !usable.contains(&&link) {
+            if !usable.is_empty() && !usable.contains(&&link) || spread && usable.len() > 1 {
                 out.push(c);
             }
         }
@@ -1027,6 +1035,8 @@ impl Routing {
 struct Mover {
     net: direct::Windows,
     closed: HashSet<Conn>,
+    /// What each working rule was for at the last run; `None` before it.
+    targets: Option<HashMap<String, Target>>,
 }
 
 impl Mover {
@@ -1036,14 +1046,31 @@ impl Mover {
         if routing.router.is_none() {
             return;
         }
+        // A rule that is new or changed to more than one connection: its
+        // program's connections all go, to come back spread. Not at the
+        // start, which would cut everything each time LanControl starts.
+        let now: HashMap<String, Target> =
+            core.cfg.rules.iter().filter(|r| !r.paused).map(|r| (r.key(), r.target.clone())).collect();
+        let respread: HashSet<String> = match &self.targets {
+            Some(old) => now
+                .iter()
+                .filter(|(k, t)| matches!(t, Target::Combined { .. }) && old.get(*k) != Some(*t))
+                .map(|(k, _)| k.clone())
+                .collect(),
+            None => HashSet::new(),
+        };
+        self.targets = Some(now);
         let conns: Vec<Conn> = self.net.connections().into_iter().filter(|c| c.remote.is_ipv4()).collect();
         self.closed.retain(|c| conns.contains(c));
-        for c in core.misplaced(&conns, |pid| exes.get(pid)) {
+        let mut moved = 0;
+        for c in core.misplaced(&conns, |pid| exes.get(pid), &respread) {
             if self.closed.insert(c) {
                 let done = self.net.close(&c);
+                moved += usize::from(done);
                 log_info!("moved a connection of process {} to its rule's connection: {done}", c.pid);
             }
         }
+        log_info!("rules or connections changed: {} open connection(s) checked, {moved} moved, {} rule(s) spread anew", conns.len(), respread.len());
     }
 }
 
@@ -2535,19 +2562,36 @@ mod tests {
         let browser = conn(2, "192.168.1.20:50004", "1.1.1.1:443");
         let all = [redirected, old, opening, lan, browser];
         let program = |pid| (pid == 1).then(|| GAME.into()).or(Some(r"C:\b\browser.exe".into()));
-        assert_eq!(c.misplaced(&all, program), [old]);
+        let none = HashSet::new();
+        assert_eq!(c.misplaced(&all, program, &none), [old]);
         // No rule now: the redirected one goes back.
         c.set_config(Config::default());
-        assert_eq!(c.misplaced(&all, program), [redirected]);
+        assert_eq!(c.misplaced(&all, program, &none), [redirected]);
         // Paused: the same. A rule whose link is down: nothing can be done.
         let mut paused = cfg_game_to_tether();
         paused.rules[0].paused = true;
         c.set_config(paused);
-        assert_eq!(c.misplaced(&all, program), [redirected]);
+        assert_eq!(c.misplaced(&all, program, &none), [redirected]);
         let mut down = core(cfg_game_to_tether(), vec![wifi(), tether(false)]);
-        assert_eq!(down.misplaced(&all, program), []);
+        assert_eq!(down.misplaced(&all, program, &none), []);
         down.set_config(Config { rules: vec![Rule::new(GAME, Target::Link(id("{GONE}")))], ..Default::default() });
-        assert_eq!(down.misplaced(&all, program), []);
+        assert_eq!(down.misplaced(&all, program, &none), []);
+    }
+
+    #[test]
+    fn a_rule_changed_to_combined_spreads_what_is_running() {
+        let home = Link { v4_prefix: 24, ..wifi() };
+        let both = Target::Combined { links: vec![id("{WIFI}"), id("{TETHER}")], sticky_by_destination: false };
+        let c = core(Config { rules: vec![Rule::new(GAME, both)], ..Default::default() }, vec![home, tether(true)]);
+        let conn = |pid, local: &str| Conn { local: local.parse().unwrap(), remote: "1.1.1.1:443".parse().unwrap(), pid, open: true };
+        let (download, other) = (conn(1, "192.168.1.20:50001"), conn(2, "192.168.1.20:50002"));
+        let program = |pid| (pid == 1).then(|| GAME.into()).or(Some(r"C:\b\browser.exe".into()));
+        let all = [download, other];
+        assert_eq!(c.misplaced(&all, program, &HashSet::new()), [], "home is one of its connections");
+        let changed: HashSet<String> = [Rule::new(GAME, Target::Link(id("{WIFI}"))).key()].into();
+        assert_eq!(c.misplaced(&all, program, &changed), [download], "only the program of the changed rule");
+        let only_home = core(cfg_game_to_tether(), vec![wifi(), tether(false)]);
+        assert_eq!(only_home.misplaced(&all, program, &changed), [], "one usable connection: nothing to spread");
     }
 
     #[test]

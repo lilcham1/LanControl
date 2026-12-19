@@ -138,6 +138,15 @@ pub fn build_v4_tcp_flags(
     v4_packet(s, d, 6, &seg)
 }
 
+/// IPv4 TCP whose header carries `options` (a multiple of 4 bytes).
+pub fn build_v4_tcp_options(src: &str, dst: &str, sport: u16, dport: u16, flags: TcpFlags, options: &[u8]) -> Vec<u8> {
+    let (s, d) = (v4(src), v4(dst));
+    let mut seg = tcp_segment(sport, dport, flags, options);
+    seg[12] = (((20 + options.len()) / 4) as u8) << 4;
+    finish_segment(&mut seg, 16, IpAddr::V4(s), IpAddr::V4(d), 6, false);
+    v4_packet(s, d, 6, &seg)
+}
+
 pub fn build_v4_tcp(src: &str, dst: &str, sport: u16, dport: u16, payload: &[u8]) -> Vec<u8> {
     build_v4_tcp_flags(src, dst, sport, dport, TcpFlags::default(), payload)
 }

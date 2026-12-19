@@ -215,6 +215,53 @@ pub fn rewrite_destination(pkt: &mut [u8], new: IpAddr) -> Result<(), RewriteErr
     rewrite(pkt, new, false)
 }
 
+/// Lowers the MSS option of a TCP SYN or SYN-ACK to `max`, fixing the TCP
+/// checksum. Returns whether it changed anything. A connection moved to
+/// another link was set up for the first link's packet size; this keeps both
+/// ends' segments small enough for the other (a phone's network is often
+/// smaller, and its "too big" messages never reach the moved connection).
+pub fn clamp_mss(pkt: &mut [u8], max: u16) -> bool {
+    let Ok(p) = parse(pkt) else { return false };
+    if p.proto != Proto::Tcp || pkt[p.l4 + 13] & 0x02 == 0 {
+        return false;
+    }
+    let header = usize::from(pkt[p.l4 + 12] >> 4) * 4;
+    if header < 20 || p.l4 + header > p.end {
+        return false;
+    }
+    let (mut i, end) = (p.l4 + 20, p.l4 + header);
+    while i < end {
+        match pkt[i] {
+            0 => break,
+            1 => i += 1,
+            kind => {
+                let Some(&len) = pkt.get(i + 1).filter(|_| i + 1 < end) else { break };
+                let len = usize::from(len);
+                if len < 2 || i + len > end {
+                    break;
+                }
+                if kind == 2 && len == 4 {
+                    let old = [pkt[i + 2], pkt[i + 3]];
+                    if u16::from_be_bytes(old) <= max {
+                        return false;
+                    }
+                    let new = max.to_be_bytes();
+                    pkt[i + 2..i + 4].copy_from_slice(&new);
+                    let c = p.csum_off();
+                    // The sum is of 16-bit words: swap both if the value is
+                    // not on a word boundary.
+                    let (o, n) = if (i + 2 - p.l4) % 2 == 0 { (old, new) } else { ([old[1], old[0]], [new[1], new[0]]) };
+                    let sum = update_checksum(u16::from_be_bytes([pkt[c], pkt[c + 1]]), &o, &n);
+                    pkt[c..c + 2].copy_from_slice(&sum.to_be_bytes());
+                    return true;
+                }
+                i += len;
+            }
+        }
+    }
+    false
+}
+
 /// SYN/FIN/RST flags of a TCP packet; `None` for UDP or unparseable packets.
 pub fn tcp_flags(pkt: &[u8]) -> Option<TcpFlags> {
     let p = parse(pkt).ok()?;
@@ -283,6 +330,37 @@ mod tests {
 
     fn sa(s: &str) -> SocketAddr {
         s.parse().unwrap()
+    }
+
+    /// A SYN with these TCP options.
+    fn syn_with(options: &[u8]) -> Vec<u8> {
+        let syn = TcpFlags { syn: true, ..TcpFlags::default() };
+        build_v4_tcp_options("192.168.1.20", "1.1.1.1", 50000, 443, syn, options)
+    }
+
+    #[test]
+    fn the_mss_of_a_syn_is_lowered_and_the_checksum_kept() {
+        let mss = |p: &[u8], at: usize| u16::from_be_bytes([p[at], p[at + 1]]);
+        let mut p = syn_with(&[2, 4, 0x05, 0xB4]); // 1460
+        assert!(checksums_valid(&p));
+        assert!(clamp_mss(&mut p, 1360));
+        assert_eq!(mss(&p, 42), 1360);
+        assert!(checksums_valid(&p));
+        assert!(!clamp_mss(&mut p, 1400), "never raised");
+        // After a no-op and window scale, at an odd place.
+        let mut odd = syn_with(&[1, 3, 3, 8, 2, 4, 0x05, 0xB4, 0, 0, 0, 0]);
+        assert!(checksums_valid(&odd));
+        assert!(clamp_mss(&mut odd, 1360));
+        assert_eq!(mss(&odd, 46), 1360);
+        assert!(checksums_valid(&odd));
+        // Not a SYN, or no option: unchanged.
+        let mut data = build_v4_tcp("192.168.1.20", "1.1.1.1", 50000, 443, &[2, 4, 0x05, 0xB4]);
+        assert!(!clamp_mss(&mut data, 1360));
+        let mut bare = syn_with(&[]);
+        assert!(!clamp_mss(&mut bare, 1360));
+        // A broken option list is left alone.
+        let mut broken = syn_with(&[2, 9, 0x05, 0xB4]);
+        assert!(!clamp_mss(&mut broken, 1360));
     }
 
     #[test]
