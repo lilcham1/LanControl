@@ -65,7 +65,8 @@ use std::sync::{Arc, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// At most one "unavailable" notice per rule in this window.
+/// At most one "unavailable" notice per rule in this window, also when its
+/// connection comes and goes quickly.
 const NOTICE_EVERY: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_secs(1);
 /// How often router and socket-event counters are logged.
@@ -527,8 +528,11 @@ impl EngineCore {
         }
         let program = rule.label();
         let w = self.waiting.entry(key.clone()).or_insert_with(|| Waiting { program, links: HashSet::new() });
+        // Once for each connection that goes: it is said again only after it
+        // came back ("back" notice) and went again.
+        let news = down.iter().any(|id| !w.links.contains(id));
         w.links.extend(down);
-        if self.last_fallback_notice.get(&key).is_some_and(|t| now.saturating_duration_since(*t) < NOTICE_EVERY) {
+        if !news || self.last_fallback_notice.get(&key).is_some_and(|t| now.saturating_duration_since(*t) < NOTICE_EVERY) {
             return None;
         }
         log_info!("{}: waiting for {:?}", w.program, w.links);
@@ -1619,7 +1623,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_notice_rate_limited_per_rule() {
+    fn fallback_notice_once_per_outage() {
         let mut c = core(cfg_game_to_tether(), vec![wifi(), tether(false)]);
         let t0 = Instant::now();
         let first = c.on_socket_event(at(tcp("192.168.1.20:50000"), t0), game(), t0);
@@ -1631,8 +1635,20 @@ mod tests {
             let t = t0 + Duration::from_secs(secs);
             assert_eq!(c.on_socket_event(at(tcp(&format!("192.168.1.20:{port}")), t), game(), t), None);
         }
-        let t = t0 + Duration::from_secs(61);
-        assert!(c.on_socket_event(at(tcp("192.168.1.20:50003"), t), game(), t).is_some());
+        // Not again while it stays away, however long.
+        for (port, secs) in [(50003, 61), (50004, 3 * 60 * 60)] {
+            let t = t0 + Duration::from_secs(secs);
+            assert_eq!(c.on_socket_event(at(tcp(&format!("192.168.1.20:{port}")), t), game(), t), None);
+        }
+        // Back, and gone again: said again, but not within a minute of the last.
+        c.on_links(vec![wifi(), tether(true)]);
+        c.on_links(vec![wifi(), tether(false)]);
+        let t = t0 + Duration::from_secs(3 * 60 * 60 + 1);
+        assert!(c.on_socket_event(at(tcp("192.168.1.20:50005"), t), game(), t).is_some());
+        c.on_links(vec![wifi(), tether(true)]);
+        c.on_links(vec![wifi(), tether(false)]);
+        let t = t + Duration::from_secs(10);
+        assert_eq!(c.on_socket_event(at(tcp("192.168.1.20:50006"), t), game(), t), None, "it came and went quickly");
     }
 
     #[test]
