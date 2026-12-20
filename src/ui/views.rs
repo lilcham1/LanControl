@@ -268,7 +268,8 @@ fn header(ui: &mut Ui, s: &ViewState, w: &mut WindowState, p: &Palette, out: &mu
         ui.spacing_mut().item_spacing.x = 10.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
         logo::paint(ui, rect);
-        ui.label(RichText::new("LanControl").heading());
+        // Not selectable: as in a title bar, a drag on the name moves the window.
+        ui.add(egui::Label::new(RichText::new("LanControl").heading()).selectable(false));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(frame::BUTTONS_WIDTH - f32::from(theme::PAGE_MARGIN) + 10.0);
             settings_button(ui, s, w, p, out);

@@ -226,6 +226,24 @@ mod tests {
         }
     }
 
+    /// Where people take a title bar: on the name, and the logo beside it.
+    #[test]
+    fn the_name_and_logo_in_the_header_move_the_window_too() {
+        let mut h = window();
+        h.frame(Vec::new());
+        let name = center(&mut h, "LanControl");
+        let logo = pos2(name.x - 60.0, name.y);
+        for from in [name, logo, name + vec2(-20.0, 0.0)] {
+            let mut h = window();
+            h.frame(Vec::new());
+            h.frame(vec![Event::PointerMoved(from)]);
+            h.commands.clear();
+            press(&mut h, from, true);
+            h.frame(vec![Event::PointerMoved(from + vec2(12.0, 12.0))]);
+            assert_eq!(h.commands, [ViewportCommand::StartDrag], "{from}");
+        }
+    }
+
     #[test]
     fn a_double_click_on_the_header_maximizes() {
         let mut h = window();
