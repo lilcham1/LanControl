@@ -19,7 +19,7 @@ use crate::ui::views::{self, UiAction, ViewState, WindowState};
 use crate::{log_error, log_info, log_warn};
 use crossbeam_channel::Receiver;
 use eframe::egui::{self, ViewportCommand};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,15 @@ pub struct LanControlApp {
     looking: Option<Background<Vec<App>>>,
     /// What ran when the panel for a new rule was opened.
     running: Vec<RunningProgram>,
+    /// Looks for the running apps while the window can be seen.
+    scan: Option<Background<(Vec<RunningProgram>, HashSet<String>)>>,
+    next_scan: Instant,
+    /// The programs that ran at the last scan, and all that have had a window
+    /// since LanControl started: an app stays listed when it goes to the tray.
+    scanned: Vec<RunningProgram>,
+    windows: HashSet<String>,
+    /// The installed apps were looked for since the window was opened.
+    looked: bool,
     quitting: bool,
     /// A newer version that is out, and the look for one.
     newer: Option<Version>,
@@ -73,6 +82,9 @@ pub struct LanControlApp {
     /// before the first save (see `config::LoadOutcome::needs_backup`).
     config_needs_backup: bool,
 }
+
+/// How often the running apps are looked for.
+const SCAN_EVERY: Duration = Duration::from_secs(4);
 
 impl LanControlApp {
     pub fn new(
@@ -148,6 +160,11 @@ impl LanControlApp {
             installed: Vec::new(),
             looking: None,
             running: Vec::new(),
+            scan: None,
+            next_scan: Instant::now(),
+            scanned: Vec::new(),
+            windows: HashSet::new(),
+            looked: false,
             quitting: false,
             newer: None,
             updating: None,
@@ -315,7 +332,7 @@ impl LanControlApp {
 
     fn status(&self) -> Status {
         // A dead engine reports nothing any more, and routes nothing.
-        let lost = || routing_state(false, !self.config.rules.is_empty());
+        let lost = || routing_state(false, self.config.rules.iter().any(|r| !r.paused), true);
         model::status(if self.engine_lost { Some(lost()) } else { self.routing }, &self.config.rules)
     }
 
@@ -404,6 +421,19 @@ impl LanControlApp {
                     self.commit();
                 }
             }
+            UiAction::UseLink(i, link) => {
+                if let Some(link) = self.links.get(link) {
+                    self.window.use_link(i, link, &mut self.config);
+                    self.commit();
+                }
+            }
+            UiAction::AddRuleFor(i) => self.window.add_rule_for(i),
+            UiAction::SwitchRule(i, link) => {
+                if let (Some(rule), Some(link)) = (self.config.rules.get_mut(i), self.links.get(link)) {
+                    rule.target = config::Target::Link(link.id.clone());
+                    self.commit();
+                }
+            }
             UiAction::SetAntiCheat(on) => {
                 log_info!("Anti-cheat mode switched {}", if on { "on" } else { "off" });
                 self.config.anticheat_mode = on;
@@ -414,6 +444,10 @@ impl LanControlApp {
                     self.config.main_link = Some(link.id.clone());
                     self.commit();
                 }
+            }
+            UiAction::ClearMainLink => {
+                self.config.main_link = None;
+                self.commit();
             }
             UiAction::SetPhoneData { limit_gb, start_day, used } => {
                 self.config.phone_limit_gb = limit_gb;
@@ -452,12 +486,51 @@ impl LanControlApp {
     fn add_rule(&mut self, ctx: &egui::Context) {
         self.running = procs::running_programs();
         self.window.add_rule(apps::list(&self.installed, self.running.clone()), &mut self.icons);
+        self.look_for_apps(ctx);
+        if let Some(panel) = &mut self.window.editor {
+            panel.looking = self.looking.is_some() && self.installed.is_empty();
+        }
+    }
+
+    fn look_for_apps(&mut self, ctx: &egui::Context) {
         if self.looking.is_none() {
             let ctx = ctx.clone();
             self.looking = Background::start("apps", apps::installed, move || ctx.request_repaint());
         }
-        if let Some(panel) = &mut self.window.editor {
-            panel.looking = self.looking.is_some() && self.installed.is_empty();
+    }
+
+    /// Keeps the list of running apps up to date while the user can see it.
+    /// `visible`: the window is open and not minimized.
+    fn scan_running(&mut self, ctx: &egui::Context, visible: bool) {
+        if let Some(found) = self.scan.as_ref().and_then(Background::poll) {
+            self.scan = None;
+            self.next_scan = Instant::now() + SCAN_EVERY;
+            if let Some((running, windows)) = found {
+                self.scanned = running;
+                self.windows.extend(windows);
+                self.list_running();
+            }
+        }
+        self.looked &= self.window.is_open();
+        if !visible {
+            return;
+        }
+        if !self.looked {
+            self.looked = true;
+            self.look_for_apps(ctx);
+        }
+        if self.scan.is_none() && Instant::now() >= self.next_scan {
+            self.next_scan = Instant::now() + SCAN_EVERY;
+            let ctx = ctx.clone();
+            let work = || (procs::running_programs(), procs::programs_with_windows());
+            self.scan = Background::start("running", work, move || ctx.request_repaint());
+        }
+    }
+
+    fn list_running(&mut self) {
+        // Until the installed ones are known, a game would show as its file.
+        if !(self.installed.is_empty() && self.looking.is_some()) {
+            self.window.running = Some(apps::important(&self.installed, self.scanned.clone(), &self.windows));
         }
     }
 
@@ -470,6 +543,9 @@ impl LanControlApp {
         if let Some(news) = &news {
             log_info!("{} installed games and apps found", news.len());
             self.installed = news.clone();
+        }
+        if !self.scanned.is_empty() {
+            self.list_running();
         }
         let panel = self.window.editor.as_mut().filter(|p| p.editor.editing.is_none());
         if let Some(panel) = panel.filter(|p| p.looking || news.is_some()) {
@@ -591,6 +667,7 @@ impl eframe::App for LanControlApp {
         if let Some(wait) = self.notices.tick(Instant::now(), self.window.is_open() && !minimized) {
             ctx.request_repaint_after(wait);
         }
+        self.scan_running(ctx, self.window.is_open() && !minimized);
         ctx.request_repaint_after(POLL);
     }
 

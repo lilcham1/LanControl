@@ -87,6 +87,7 @@ impl Harness {
         theme::apply(&ctx, false);
         let config = Config { rules, ..Default::default() };
         let mut window = WindowState::default();
+        window.running = Some(Vec::new());
         window.input.is_down = |_| false;
         window.input.double_click_time = || 0.5;
         Harness {
@@ -165,8 +166,12 @@ impl Harness {
                 UiAction::DismissNotice(id) => self.notices.dismiss(id),
                 UiAction::DeleteRule(i) => drop(self.config.rules.remove(i)),
                 UiAction::PauseRule(i, paused) => self.config.rules[i].paused = paused,
+                UiAction::UseLink(i, link) => self.window.use_link(i, &self.links[link], &mut self.config),
+                UiAction::AddRuleFor(i) => self.window.add_rule_for(i),
+                UiAction::SwitchRule(i, link) => self.config.rules[i].target = Target::Link(self.links[link].id.clone()),
                 UiAction::SetAntiCheat(on) => self.config.anticheat_mode = on,
                 UiAction::SetMainLink(i) => self.config.main_link = Some(self.links[i].id.clone()),
+                UiAction::ClearMainLink => self.config.main_link = None,
                 _ => {}
             }
         }

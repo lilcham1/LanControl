@@ -837,6 +837,12 @@ mod tests {
     impl Harness {
         /// Presses the control called `label` and does what the app does.
         fn act(&mut self, label: &str) -> Vec<UiAction> {
+            if label == ADD {
+                // Its button is in a menu of its own.
+                let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+                let actions = self.shortcut(ctrl, Key::N);
+                return self.react(actions);
+            }
             let at = self.node(label).center();
             let actions = self.click_at(at);
             self.react(actions)
@@ -1087,10 +1093,9 @@ mod tests {
     }
 
     /// All that the main window offers, with the panel open.
-    const BEHIND: [&str; 7] = [
+    const BEHIND: [&str; 6] = [
         "Show IP addresses",
         "Other adapters (1)",
-        ADD,
         "Edit the rule for one.exe",
         "Remove the rule for one.exe",
         "Dismiss information: A notice",
@@ -1133,7 +1138,7 @@ mod tests {
         }
 
         let (mut h, _) = open(WINDOW_MIN_SIZE);
-        let before = h.places("RULES");
+        let before = h.places("APPS");
         h.frame(vec![Event::PointerMoved(pos2(8.0, 200.0))]);
         for _ in 0..10 {
             let delta = vec2(0.0, -50.0);
@@ -1145,7 +1150,7 @@ mod tests {
                 modifiers: Modifiers::NONE,
             }]);
         }
-        assert_eq!(h.places("RULES"), before, "the page behind does not scroll");
+        assert_eq!(h.places("APPS"), before, "the page behind does not scroll");
     }
 
     #[test]
@@ -1185,10 +1190,11 @@ mod tests {
                 h.frame(Vec::new());
                 h.frame(Vec::new());
                 assert!(!h.is_open());
-                assert_eq!(h.focused().as_deref(), Some(opener), "after {close}");
+                let back = if opener == ADD { "Settings" } else { opener };
+                assert_eq!(h.focused().as_deref(), Some(back), "after {close}");
             }
         }
-        // The first rule: the button that opened the panel is not there now.
+        // The first rule: the menu that opened the panel is closed now.
         let mut h = window(Vec::new());
         h.act(ADD);
         h.act("steam.exe");
@@ -1196,7 +1202,7 @@ mod tests {
         h.act("Save");
         h.frame(Vec::new());
         h.frame(Vec::new());
-        assert_eq!(h.focused().as_deref(), Some(ADD));
+        assert_eq!(h.focused().as_deref(), Some("Settings"));
     }
 
     #[test]

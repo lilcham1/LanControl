@@ -115,6 +115,7 @@ struct Args {
     program: Option<String>,
     pick: Vec<usize>,
     size: Option<[f32; 2]>,
+    click: Option<[f32; 2]>,
     screenshot: Option<PathBuf>,
     icon: Option<PathBuf>,
     renderer: Draw,
@@ -162,6 +163,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 let size = v.split_once('x').and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?]));
                 let size = size.filter(|s: &[f32; 2]| s.iter().all(|n| (100.0..=8000.0).contains(n)));
                 out.size = Some(size.ok_or(format!("bad size '{v}', expected e.g. 760x520"))?);
+            }
+            "--click" => {
+                let v = args.next().unwrap_or_default();
+                let at = v.split_once('x').and_then(|(x, y)| Some([x.parse().ok()?, y.parse().ok()?]));
+                out.click = Some(at.ok_or("--click needs a place in the window, e.g. 380x410")?);
             }
             "--screenshot" => out.screenshot = Some(args.next().ok_or("--screenshot needs a file name")?.into()),
             "--renderer" => {
@@ -302,6 +308,13 @@ fn programs() -> Vec<App> {
     out
 }
 
+/// Those in the main window's list.
+fn running_apps(args: &Args) -> Vec<App> {
+    let mut apps = programs();
+    apps.retain(|a| if args.demo { a.name == "Discord" || a.name == "mspaint.exe" } else { a.running && a.kind != Kind::Program || a.name == "mspaint.exe" });
+    if args.empty { Vec::new() } else { apps }
+}
+
 fn running_programs() -> Vec<RunningProgram> {
     let system = ["cmd", "conhost", "dxdiag", "mmc", "msinfo32", "mspaint", "mstsc", "notepad", "perfmon", "Taskmgr"];
     let mut paths: Vec<PathBuf> = system.iter().map(|n| format!(r"C:\Windows\System32\{n}.exe").into()).collect();
@@ -393,6 +406,8 @@ struct Shot {
     /// When the first frame was drawn.
     started: Option<Instant>,
     scroll: bool,
+    /// Where to click before the picture is taken.
+    click: Option<egui::Pos2>,
     done: mpsc::Sender<Result<(), String>>,
 }
 
@@ -426,6 +441,7 @@ impl Preview {
         if args.confirm && let Some(rule) = p.config.rules.get(1) {
             p.window.confirm_delete.open(1, rule, false);
         }
+        p.window.running = Some(running_apps(args));
         p.window.asks_mode = args.ask;
         p.window.open_settings = args.settings;
         if args.phone {
@@ -482,6 +498,9 @@ impl Preview {
                 self.config.rules[i].paused = paused;
                 self.status = model::status(Some(RoutingState::On), &self.config.rules);
             }
+            UiAction::UseLink(i, link) => self.window.use_link(i, &self.links[link], &mut self.config),
+            UiAction::AddRuleFor(i) => self.window.add_rule_for(i),
+            UiAction::SwitchRule(i, link) => self.config.rules[i].target = Target::Link(self.links[link].id.clone()),
             UiAction::SetAntiCheat(on) => {
                 self.config.anticheat_mode = on;
                 self.status = if on { Status::RestartNeeded } else { Status::RoutingOn };
@@ -490,7 +509,13 @@ impl Preview {
                 (self.config.phone_limit_gb, self.config.phone_month_day) = (limit_gb, Some(start_day));
                 self.phone_used = used.or(self.phone_used);
             }
-            UiAction::SetMainLink(i) => self.config.main_link = Some(self.links[i].id.clone()),
+            UiAction::SetMainLink(i) => {
+                self.config.main_link = Some(self.links[i].id.clone());
+                for (n, link) in self.links.iter_mut().enumerate() {
+                    link.is_default = n == i;
+                }
+            }
+            UiAction::ClearMainLink => self.config.main_link = None,
             UiAction::DismissNotice(id) => self.notices.dismiss(id),
             UiAction::SetAutostart(on) => self.config.start_with_windows = on,
             UiAction::AddRule => self.window.add_rule(programs(), &mut self.icons),
@@ -514,6 +539,14 @@ impl eframe::App for Preview {
         if let Some(shot) = &self.shot {
             // The real mouse must not leave a hover in the picture.
             input.events.clear();
+            if let Some(at) = shot.click {
+                input.events.push(egui::Event::PointerMoved(at));
+                // Early, so that what opens has settled.
+                if let Some(pressed) = [(4, true), (5, false)].iter().find(|(n, _)| *n == shot.frames).map(|(_, p)| *p) {
+                    let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
+                    input.events.push(egui::Event::PointerButton { pos: at, button, pressed, modifiers });
+                }
+            }
             if shot.scroll && shot.frames < SETTLE_FRAMES / 2 {
                 // At the page's edge, where nothing reacts to the pointer.
                 input.events.push(egui::Event::PointerMoved(egui::pos2(4.0, 150.0)));
@@ -653,7 +686,7 @@ fn main() -> ExitCode {
         };
     }
     let (done, result) = mpsc::channel();
-    let shot = args.screenshot.clone().map(|path| Shot { path, frames: 0, started: None, scroll: args.scroll, done });
+    let shot = args.screenshot.clone().map(|path| Shot { path, frames: 0, started: None, scroll: args.scroll, click: args.click.map(Into::into), done });
     let taking_shot = shot.is_some();
     if taking_shot {
         std::thread::spawn(|| {

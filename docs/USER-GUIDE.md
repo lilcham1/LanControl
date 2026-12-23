@@ -30,7 +30,7 @@ The pill at the top right says what LanControl is doing:
 | **Restart needed** | Anti-cheat mode is on, but the driver is still loaded. Restart your PC before you play. |
 | **Stepped aside** | You have rules, but they don't apply now because something went wrong. Every program uses Windows' default connection. |
 
-The **gear** next to it opens the settings: Start with Windows, Anti-cheat mode,
+The **gear** next to it opens the settings: Add rule, Start with Windows, Anti-cheat mode,
 updates and the log folder.
 
 The window follows Windows' light or dark mode.
@@ -41,7 +41,14 @@ Each connection has a card with its name, its download (↓) and upload (↑) sp
 now, and a graph of the download speed over the last 30 seconds. Labels on the
 card:
 
-- **Default**: Windows uses this connection for every program without a rule.
+- **Default**: every program without a rule uses this connection. To choose
+  another one, click **Make default** on its card. Programs that run move there
+  too: games go on, and downloads that are already open finish where they are.
+  **Default ×** marks a default that you chose; click it to let Windows choose
+  again. Your choice is kept while LanControl is closed, but only works while it
+  runs. If the connection is gone, Windows' own choice is used until it is back.
+  To move a game during a match, switch the game itself under **Apps** instead:
+  only then can LanControl keep its server from losing it.
 - **Up**: it works.
 - **No internet**: the adapter is on, but it is not connected to a router that
   leads to the internet. This is usual for virtual adapters. LanControl doesn't
@@ -83,6 +90,16 @@ runs. Other Wi‑Fi hotspots look like any Wi‑Fi to LanControl and are not cou
 What the phone uses itself is not counted either, and your phone company may
 count a little differently.
 
+### Apps
+
+The list shows the games and apps you are using now: every running game, and
+every program that has, or has had, a window. Windows' own programs and
+background helpers are left out. **Default connection** means that LanControl
+leaves the app alone. Click it and pick a connection, and the app uses that one
+from then on, also the next time it runs. **Use more than one…** spreads it over
+several. This choice is a *rule*. Apps with a rule are at the top, and stay in the
+list while they are closed.
+
 ### Rules
 
 Each row is one rule: a game, app or program and the connections it uses. The
@@ -90,15 +107,26 @@ pencil changes the rule, and the bin removes it after you confirm with **Yes**.
 Point at a name to see what it covers on your PC, or at a grey connection to see
 what is wrong with it. Programs without a rule use Windows' default connection.
 
+To **switch a rule to another connection**, click the connection in its row and
+pick another one. You don't have to unplug anything. It works while the program
+runs, also for a match in progress: the game keeps running and its traffic goes
+the other way from then on. The game's server sees a new address, as when you pull a cable: most
+games go on, but one that does not accept that may reconnect or leave the match. If its server
+only answers on the old connection, LanControl puts the match back there after
+about four seconds and tells you. A switch can freeze a game for a second or two,
+while it finds its server again. Rules for more than one connection are changed with the pencil.
+
 The **pause** button switches a rule off without losing it; the same button
-switches it on again. While a rule is paused, new connections of its program use
-Windows' default connection, as if there were no rule. Connections that are
-already open are not cut: they stay where they are until the program closes
-them.
+switches it on again. While a rule is paused, its program uses the default
+connection, as if there were no rule. What is running moves there too. While no
+rule sends anything over another connection than the default one, LanControl does
+not touch your traffic at all.
 
 ### Adding a rule
 
-1. Click **+ Add rule**.
+Only needed for a program that is not in the list, or before you start it.
+
+1. Click the gear, then **+  Add rule**, or press Ctrl+N.
 2. Pick the game or app. The list has your installed games, then your apps, then
    other programs that are running now. Type in the search box to narrow it;
    Enter then picks the highlighted one. Use **Browse…** to pick any `.exe` that
@@ -122,12 +150,12 @@ is unplugged or gone stays in the rule, shown in grey, until you untick it.
 A rule applies right away, also to a program that already runs: LanControl
 closes the program's connections that are on another connection, and the
 program opens new ones on the right one. Browsers, Steam and most apps do that by
-themselves, so you notice at most a short pause. Two exceptions keep their
-connection until they end:
-
-- Game traffic and calls (UDP), so a match in progress is not cut off. The next
-  match uses the new connection.
-- IPv6 connections, which Windows does not let LanControl close.
+themselves, so you notice at most a short pause. Game traffic and calls (UDP) are
+sent the other way without closing anything. The same happens when a rule's
+connection comes back, for example when you plug in your phone during a match.
+If the phone goes during a match, the match moves to the default connection.
+IPv6 connections of the TCP kind keep their connection until they end, because
+Windows does not let LanControl close them.
 
 If none of a rule's connections can be used, the program uses Windows' default
 connection until one is back.
@@ -257,8 +285,8 @@ never show IP addresses.
 |---|---|
 | *program: connection unavailable, using default connection* or *program: its connection is missing…* | None of the rule's connections can be used now. A missing one is no longer on this PC. The program's new connections use Windows' default connection until one is back. |
 | *connection back, program using it again* | The connection is back, and the rule applies again for new connections. |
-| *connection unavailable, everything uses Windows' default connection* | In Anti-cheat mode: the connection you chose is gone. It is used again when it is back. |
-| *Couldn't change which connection everything uses…* | In Anti-cheat mode: the notice says why, for example a VPN. Windows' default connection is used. |
+| *connection unavailable, using Windows' default connection* | The default connection you chose is gone. It is used again when it is back. |
+| *Couldn't change the default connection…* | The notice says why, for example a VPN. Windows' default connection is used. |
 | *Couldn't start routing…* | Your rules don't apply. The notice says why, for example that the driver files are missing. Fix that and restart LanControl. |
 | *Routing stopped after an internal error…* or *…repeated internal errors…* | LanControl found a problem in its own packet handling and stepped aside, so your internet keeps working. Restart LanControl to use your rules again. Saving a changed rule also tries again, but not after three failures in a short time. Details are in the log. |
 | *Couldn't update routing for a changed connection…* | After a connection changed, LanControl couldn't update its packet filters. Programs with a rule may fail to connect until it succeeds. LanControl keeps retrying; programs without a rule are not affected. If it persists, quit and restart LanControl. |

@@ -369,6 +369,14 @@ fn rows_of_the_tcp_table_are_read() {
     assert_eq!(got.pid, 9);
 }
 
+#[test]
+fn rows_of_the_udp_table_are_read() {
+    let port = |p: u16| u32::from(p.to_be());
+    let v4 = [u32::from_ne_bytes([10, 0, 0, 2]), port(27_015), 77];
+    assert_eq!(sys::udp_v4(&v4), ("10.0.0.2:27015".parse().unwrap(), 77));
+    assert_eq!(sys::udp_v6(&[0, 0, 0, 0, 0, port(27_015), 9]), ("[::]:27015".parse().unwrap(), 9));
+}
+
 /// Reads this PC's own table and connections, and changes nothing.
 #[test]
 fn windows_tells_its_routes_and_connections() {

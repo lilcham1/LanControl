@@ -4,7 +4,8 @@
 
 ![LanControl with a rule for Dota 2 on the phone and one for Steam on Ethernet](docs/lancontrol.png)
 
-- **Rules per game or app.** Pick a game from the list, pick a connection. The rule covers the whole game folder.
+- **Rules per game or app.** Running games and apps are in a list: click one's connection to switch it, also during a match. The rule covers the whole game folder.
+- **Your default connection.** One click makes another connection the default for everything else, without unplugging anything.
 - **Combine connections.** Let one program spread its connections over several.
 - **Anti-cheat mode.** Routes without a network driver, for games that may not accept one.
 - **Phone data counter.** See what you used this month and which apps used it, and get a warning before you reach your limit.
@@ -26,7 +27,7 @@ The [user guide](docs/USER-GUIDE.md) explains everything in the window.
 - One download cannot be faster than the connection it is on. Combining helps programs that open many connections.
 - **Anti-cheat:** normally LanControl uses the [WinDivert](https://reqrypt.org/windivert.html) network driver. Some strict anti-cheats may not accept it. Use Anti-cheat mode and restart the PC before you play such a game. Nobody can promise that every anti-cheat accepts it.
 - LanControl looks for a newer version once a day, on GitHub. You can turn that off.
-- A rule applies right away, also to programs that already run. Games and calls keep a match that is in progress on its connection.
+- A rule applies right away, also to programs that already run. A match in progress moves too. Most games go on, as when you pull a cable, but one that does not accept a new address may reconnect.
 
 ## Build
 

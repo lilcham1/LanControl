@@ -110,22 +110,22 @@ pub enum UiEvent {
 /// engine acts on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoutingState {
-    /// A router runs and there are rules.
+    /// The rules work. No router runs if they only name the default link.
     On,
-    /// No rules (also while the router drains after the last one went).
+    /// No rules, or all are paused (also while the router drains then).
     Idle,
-    /// There are rules but no router runs: it failed open, could not start,
+    /// A router is needed but none runs: it failed open, could not start,
     /// or was given up.
     Stopped,
     /// Anti-cheat mode. `restart`: the driver is still loaded.
     WithoutDriver { restart: bool },
 }
 
-pub fn routing_state(running: bool, has_rules: bool) -> RoutingState {
-    match (running, has_rules) {
-        (_, false) => RoutingState::Idle,
-        (true, true) => RoutingState::On,
-        (false, true) => RoutingState::Stopped,
+pub fn routing_state(running: bool, has_rules: bool, needed: bool) -> RoutingState {
+    match (running, has_rules, needed) {
+        (_, false, _) => RoutingState::Idle,
+        (false, true, true) => RoutingState::Stopped,
+        _ => RoutingState::On,
     }
 }
 
@@ -186,6 +186,24 @@ fn unavailable_text(rule: &Rule, wanted: &[LinkId], links: &[Link]) -> String {
     format!("{}: {what}, using default connection", rule.label())
 }
 
+/// A port of [`divert::FRESH_PORTS`] at `ip` that nobody uses, or used lately.
+fn fresh_port(
+    next: &mut u16,
+    flows: &FlowTable,
+    flow: &FiveTuple,
+    ip: IpAddr,
+    sockets: &[(SocketAddr, u32)],
+) -> Option<u16> {
+    let (first, count) = (*divert::FRESH_PORTS.start(), divert::FRESH_PORTS.len() as u16);
+    (0..count).find_map(|_| {
+        *next = (*next + 1) % count;
+        let port = first + *next;
+        let at = SocketAddr::new(ip, port);
+        let free = sockets.iter().all(|(s, _)| s.port() != port) && flows.can_rewrite_to(flow, at) && !flows.is_lingering(at);
+        free.then_some(port)
+    })
+}
+
 /// The flow table, if it can be had within `wait`.
 fn lock_flows(shared: &Shared, wait: Duration) -> Option<MutexGuard<'_, FlowTable>> {
     deadline::lock_within(&shared.flows, wait)
@@ -233,6 +251,14 @@ struct Waiting {
 }
 
 /// All engine state and decisions, without threads or WinDivert handles.
+/// A running UDP flow that was moved to a connection of its rule.
+struct Switched {
+    exe: PathBuf,
+    wanted: Vec<LinkId>,
+    /// Its peer did not follow, so it is back and stays while `wanted` does.
+    kept: bool,
+}
+
 pub struct EngineCore {
     cfg: Config,
     picker: Picker,
@@ -244,6 +270,10 @@ pub struct EngineCore {
     /// [`Rule::key`] → links it is waiting on.
     waiting: HashMap<String, Waiting>,
     counters: Counters,
+    /// For [`fresh_port`].
+    next_port: u16,
+    /// Running UDP flows that [`align_udp`](Self::align_udp) moved.
+    switched: HashMap<FiveTuple, Switched>,
     /// Local addresses the active outbound filter captures, and since when
     /// (the swap that added them). Only a connect at or after that time has
     /// its first packet seen by the router, so only such a flow may be
@@ -263,7 +293,14 @@ pub struct EngineCore {
     /// monitor so it never drops them from a link (review N3). Never taken
     /// together with another lock (review m5).
     pinned_v6: PinnedV6,
+    /// UDP flows that a peer started: they never change route, see
+    /// [`EngineCore::on_accept`].
+    accepted: HashSet<FiveTuple>,
+    /// Size of `accepted` at which flows that are gone are taken out of it.
+    accepted_limit: usize,
 }
+
+const ACCEPTED_MIN: usize = 1024;
 
 impl EngineCore {
     pub fn new(cfg: Config, links: Vec<Link>, seed: u64) -> EngineCore {
@@ -277,11 +314,15 @@ impl EngineCore {
             last_fallback_notice: HashMap::new(),
             waiting: HashMap::new(),
             counters: Counters::default(),
+            next_port: (seed % 1999) as u16,
+            switched: HashMap::new(),
             captured: HashMap::new(),
             active_lan: None,
             replies: HashSet::new(),
             flows_wait: FLOWS_WAIT,
             pinned_v6: PinnedV6::default(),
+            accepted: HashSet::new(),
+            accepted_limit: ACCEPTED_MIN,
         };
         core.note_steam();
         core
@@ -508,6 +549,7 @@ impl EngineCore {
         };
         flows.insert(ev.tuple, route, now);
         drop(flows);
+        self.accepted.remove(&ev.tuple);
 
         let text = notice?;
         // decide only returns a notice when a rule matched.
@@ -564,9 +606,202 @@ impl EngineCore {
         };
         if flows.lookup_outbound(&tuple, now).is_none() {
             flows.insert(tuple, Route::Default, now);
+            self.accepted.insert(tuple);
+            if self.accepted.len() >= self.accepted_limit {
+                self.accepted.retain(|t| flows.route(t).is_some());
+                self.accepted_limit = ACCEPTED_MIN.max(2 * self.accepted.len());
+            }
         }
         drop(flows);
         self.counters.accepted += 1;
+    }
+
+    /// Moves the running UDP flows of programs to a connection of their rule,
+    /// or back to the default one: a match in progress, whose socket nobody
+    /// else can close. The program keeps its socket and its peer sees a new
+    /// address, as after a cable was pulled; what the peer still sends to the
+    /// old one arrives too. Flows on one of the rule's connections already
+    /// stay. `sockets`: the open UDP sockets and their processes. Returns the
+    /// programs, once per flow.
+    pub fn align_udp(
+        &mut self,
+        sockets: &[(SocketAddr, u32)],
+        mut program: impl FnMut(u32) -> Option<PathBuf>,
+        now: Instant,
+    ) -> Vec<PathBuf> {
+        let Some(default) = self.links.iter().find(|l| l.is_default).cloned() else { return Vec::new() };
+        let Some(flows) = lock_flows(&self.shared, COUNT_WAIT) else { return Vec::new() };
+        let running = flows.udp_flows();
+        self.switched.retain(|t, _| flows.route(t).is_some());
+        drop(flows);
+
+        // The programs are looked up while the table is free.
+        let mut owners: HashMap<u16, Vec<(IpAddr, u32)>> = HashMap::new();
+        for (local, pid) in sockets.iter().filter(|(_, pid)| !is_system_pid(*pid)) {
+            owners.entry(local.port()).or_default().push((local.ip(), *pid));
+        }
+        let mut exes: HashMap<u32, Option<PathBuf>> = HashMap::new();
+        let mut todo = Vec::new();
+        for (tuple, route) in running {
+            let ip = tuple.local.ip();
+            // Bound to another link by its program, or not seen by the router.
+            if !default.has_addr(ip)
+                || !self.was_captured(ip, now)
+                || self.bypasses(tuple.remote.ip())
+                || self.accepted.contains(&tuple)
+            {
+                continue;
+            }
+            let Some(at) = owners.get(&tuple.local.port()) else { continue };
+            let owner = at.iter().find(|(a, _)| *a == ip).or_else(|| at.iter().find(|(a, _)| is_unspecified(*a)));
+            let Some((_, pid)) = owner else { continue };
+            let Some(exe) = exes.entry(*pid).or_insert_with(|| program(*pid)).clone() else { continue };
+            let wanted = match self.cfg.rule_for(&exe).map(|r| r.target.clone()) {
+                Some(Target::Link(id)) => vec![id],
+                Some(Target::Combined { links, .. }) => links,
+                None => vec![default.id.clone()],
+            };
+            let here = match &route {
+                Route::Redirect { link, .. } => link,
+                Route::Default => &default.id,
+            };
+            if wanted.contains(here) {
+                // Wanted here again: the next switch is a new try.
+                self.switched.retain(|t, s| *t != tuple || !s.kept);
+                continue;
+            }
+            if self.switched.get(&tuple).is_some_and(|s| s.kept && s.wanted == wanted) || !self.links.iter().any(|l| l.usable() && wanted.contains(&l.id)) {
+                continue;
+            }
+            todo.push((tuple, *pid, exe, wanted));
+        }
+        for (tuple, ..) in &todo {
+            self.pin_v6(tuple.local.ip());
+        }
+
+        let mut moved = Vec::new();
+        let Some(mut flows) = lock_flows(&self.shared, self.flows_wait) else {
+            self.lock_busy("switching a running program");
+            return moved;
+        };
+        // Flows of one socket get the same port, as they had before.
+        let mut ports: HashMap<(SocketAddr, IpAddr), u16> = HashMap::new();
+        for (tuple, pid, exe, wanted) in todo {
+            if flows.route(&tuple).is_none() {
+                continue;
+            }
+            let ev = SocketEvent { pid, tuple, at: now, accepted: false };
+            let (route, _) = decide(&ev, Some(&exe), &self.cfg, &mut self.picker, &self.links, &self.tp, &flows);
+            let fits = match &route {
+                Route::Redirect { rewritten_local, .. } => self.replies.contains(rewritten_local),
+                Route::Default => wanted.contains(&default.id),
+            };
+            if fits {
+                let ip = match &route {
+                    Route::Redirect { rewritten_local, .. } => *rewritten_local,
+                    Route::Default => tuple.local.ip(),
+                };
+                // Back at an address it left: with its old port the peer can
+                // take it for the session that ended there, and ignore it. On
+                // the default link always, as only then its answers are seen.
+                let mut port = None;
+                if route == Route::Default || flows.was_at(&tuple, ip) {
+                    let known = ports.get(&(tuple.local, ip)).copied();
+                    port = known.filter(|p| flows.can_rewrite_to(&tuple, SocketAddr::new(ip, *p)));
+                    port = port.or_else(|| flows.sibling_port(&tuple, ip));
+                    port = port.or_else(|| fresh_port(&mut self.next_port, &flows, &tuple, ip, sockets));
+                }
+                let route = match port {
+                    Some(port) => {
+                        ports.insert((tuple.local, ip), port);
+                        match route {
+                            Route::Default => Route::Redirect { link: default.id.clone(), rewritten_local: ip },
+                            r => r,
+                        }
+                    }
+                    None => route,
+                };
+                flows.switch(tuple, route, port, now);
+                self.switched.insert(tuple, Switched { exe: exe.clone(), wanted, kept: false });
+                moved.push(exe);
+            }
+        }
+        moved
+    }
+
+    /// Notes which ports the filters must name. Returns whether they differ
+    /// from the last ones: then update the filters.
+    pub fn note_ports(&self) -> bool {
+        let Some(flows) = lock_flows(&self.shared, self.flows_wait) else { return false };
+        let now = divert::Ports { held: flows.held_ports(), left: flows.left_ports() };
+        drop(flows);
+        let mut ports = self.shared.ports.lock().unwrap_or_else(|e| e.into_inner());
+        let differ = *ports != now;
+        *ports = now;
+        differ
+    }
+
+    /// Takes switches back that the peer does not follow, before the program
+    /// loses it. Returns what to tell the user.
+    pub fn undo_failed_switches(&mut self, now: Instant) -> Vec<UiEvent> {
+        if self.switched.is_empty() {
+            return Vec::new();
+        }
+        let Some(mut flows) = lock_flows(&self.shared, self.flows_wait) else { return Vec::new() };
+        let answered = flows.take_answered();
+        if let Some(longest) = answered.iter().max() {
+            log_info!("{} switched flow(s) answered on the new connection, after at most {} ms", answered.len(), longest.as_millis());
+        }
+        for report in flows.take_reports(now).iter().take(8) {
+            log_info!("switched flow, packets in each second after: {report}");
+        }
+        let mut told = Vec::new();
+        let mut out = Vec::new();
+        for tuple in flows.failed_trials(now) {
+            let link = match flows.undo_switch(tuple, now) {
+                Some(Route::Redirect { link, .. }) => Some(link),
+                Some(Route::Default) => self.links.iter().find(|l| l.is_default).map(|l| l.id.clone()),
+                None => continue,
+            };
+            log_warn!("a switched flow was still answered on the old connection only: moved back there");
+            let Some(s) = self.switched.get_mut(&tuple) else { continue };
+            s.kept = true;
+            if !told.contains(&s.exe) {
+                told.push(s.exe.clone());
+                let name = self.links.iter().find(|l| Some(&l.id) == link.as_ref()).map_or("its connection", |l| l.name.as_str());
+                let program = s.exe.file_stem().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                out.push(UiEvent::Notice(format!(
+                    "{program} stays on {name} for now: its server didn't follow the switch. New connections use the new one."
+                )));
+            }
+        }
+        out
+    }
+
+    /// Before the flows of connections that are gone are forgotten: a running
+    /// UDP flow goes on over the default link, from a new port.
+    fn rescue_udp(next_port: &mut u16, flows: &mut FlowTable, links: &[Link], now: Instant) {
+        let Some(home) = links.iter().find(|l| l.is_default && l.usable()) else { return };
+        let gone = |route: &Route| match route {
+            Route::Redirect { link, rewritten_local } => {
+                !links.iter().any(|l| l.id == *link && l.usable() && l.has_addr(*rewritten_local))
+            }
+            Route::Default => false,
+        };
+        let mut lost = flows.udp_flows();
+        lost.retain(|(t, r)| home.has_addr(t.local.ip()) && gone(r));
+        if lost.is_empty() {
+            return;
+        }
+        let sockets = direct::udp_sockets();
+        for (tuple, _) in &lost {
+            let ip = tuple.local.ip();
+            let port = flows.sibling_port(tuple, ip).or_else(|| fresh_port(next_port, flows, tuple, ip, &sockets));
+            if port.is_some() {
+                flows.switch(*tuple, Route::Redirect { link: home.id.clone(), rewritten_local: ip }, port, now);
+            }
+        }
+        log_info!("{} running UDP flow(s) moved to the default connection: theirs is gone", lost.len());
     }
 
     /// How much each program used of phone data, of what was `seen`. `exe`
@@ -664,6 +899,7 @@ impl EngineCore {
         let still: HashSet<IpAddr> = divert::outbound_sources(&links).into_iter().collect();
         self.captured.retain(|a, _| still.contains(a));
         if let Some(mut flows) = lock_flows(&self.shared, self.flows_wait) {
+            Self::rescue_udp(&mut self.next_port, &mut flows, &links, Instant::now());
             for old in &self.links {
                 for a in old.addrs().filter(|a| !new_addrs.contains(a)) {
                     flows.retire_address(a);
@@ -692,6 +928,8 @@ impl EngineCore {
             if lan.is_some() && lan != divert::bypassed_lan(&self.links) {
                 flows.retire_remotes(&|ip| divert::bypasses_router(ip, &links));
             }
+            *self.shared.ports.lock().unwrap_or_else(|e| e.into_inner()) =
+                divert::Ports { held: flows.held_ports(), left: flows.left_ports() };
             drop(flows);
         } else {
             self.lock_busy("retiring flows of changed links");
@@ -746,6 +984,30 @@ impl EngineCore {
             self.lock_busy("redirect check");
             true
         })
+    }
+
+    /// Whether a rule sends anything over another link than the default one,
+    /// so that packets must be looked at. `None` while there is no default.
+    pub fn needs_router(&self) -> Option<bool> {
+        let mut active = self.cfg.rules.iter().filter(|r| !r.paused).peekable();
+        if active.peek().is_none() {
+            return Some(false);
+        }
+        let default = &self.links.iter().find(|l| l.is_default)?.id;
+        Some(active.any(|r| match &r.target {
+            Target::Link(id) => id != default,
+            Target::Combined { links, .. } => links.iter().any(|id| id != default),
+        }))
+    }
+
+    /// See [`FlowTable::has_udp_redirects`].
+    fn has_udp_redirects(&self) -> bool {
+        lock_flows(&self.shared, self.flows_wait).is_none_or(|f| f.has_udp_redirects())
+    }
+
+    /// See [`FlowTable::take_undecided`].
+    fn take_undecided(&self) -> bool {
+        lock_flows(&self.shared, self.flows_wait).is_some_and(|mut f| f.take_undecided())
     }
 
     /// Forgets every flow (used when the router stops) by switching to a
@@ -820,7 +1082,8 @@ fn drain_expired(since: Option<Instant>, now: Instant) -> bool {
     since.is_some_and(|t| now.saturating_duration_since(t) >= DRAIN_MAX)
 }
 
-/// Router lifecycle. Runs while there are rules. When the rules go away it
+/// Router lifecycle. Runs while a rule needs it
+/// ([`EngineCore::needs_router`]). When none does any more it
 /// keeps running until the last redirected flow has ended or expired
 /// (existing flows are left alone) or the drain hit [`DRAIN_MAX`] (the
 /// caller then passes `has_redirects = false`), then stops. Rules coming
@@ -859,6 +1122,8 @@ struct Routing {
     draining_since: Option<Instant>,
     /// The last filter update failed; retried every tick until it works.
     filters_failed: bool,
+    /// Whether a rule needed the router at the last [`reconcile`](Self::reconcile).
+    wanted: bool,
     /// When the running router started.
     started_at: Option<Instant>,
     /// Fail-opens in a row of routers that had not run [`HEALTHY_FOR`].
@@ -874,6 +1139,7 @@ impl Routing {
             listener: None,
             router: None,
             draining_since: None,
+            wanted: false,
             filters_failed: false,
             started_at: None,
             quick_trips: 0,
@@ -884,10 +1150,13 @@ impl Routing {
     /// Tells the UI the routing state if it changed. Reads only the engine
     /// thread's own fields: no lock, no router call.
     fn report_state(&mut self, core: &EngineCore, mode: &Mode, send: &dyn Fn(UiEvent)) {
-        let state = match mode.direct {
-            Some(_) if mode.failed => RoutingState::Stopped,
-            Some(_) => RoutingState::WithoutDriver { restart: direct::driver_loaded() },
-            None => routing_state(self.router.is_some(), !core.config().rules.is_empty()),
+        let state = if !mode.anticheat {
+            let has_rules = core.config().rules.iter().any(|r| !r.paused);
+            routing_state(self.router.is_some(), has_rules, self.needed(core))
+        } else if mode.failed {
+            RoutingState::Stopped
+        } else {
+            RoutingState::WithoutDriver { restart: direct::driver_loaded() }
         };
         if self.reported != Some(state) {
             self.reported = Some(state);
@@ -909,29 +1178,37 @@ impl Routing {
         }
     }
 
-    /// Starts or stops the router to match the config. Returns an error text
+    /// Without a default link, which can be back in a moment, as before.
+    fn needed(&self, core: &EngineCore) -> bool {
+        core.needs_router().unwrap_or(self.wanted)
+    }
+
+    /// Starts or stops the router to match the config and links. Returns an error text
     /// for the UI if routing is wanted but could not start.
     fn reconcile(&mut self, core: &mut EngineCore) -> Option<String> {
         let now = Instant::now();
-        let has_rules = !core.config().rules.is_empty();
-        if has_rules || self.router.is_none() {
+        let needed = self.needed(core);
+        self.wanted = needed;
+        if needed || self.router.is_none() {
             self.draining_since = None;
         } else if self.draining_since.is_none() {
-            log_info!("reconcile: no rules left; draining redirected flows for at most {} s", DRAIN_MAX.as_secs());
+            log_info!("reconcile: no rule needs the router; draining redirected flows for at most {} s", DRAIN_MAX.as_secs());
             self.draining_since = Some(now);
         }
         let expired = drain_expired(self.draining_since, now);
-        let action = router_action(self.router.is_some(), has_rules, !expired && core.has_redirects());
+        // A match goes on for as long as it takes; UDP flows end when silent.
+        let expired = expired && !core.has_udp_redirects();
+        let action = router_action(self.router.is_some(), needed, !expired && core.has_redirects());
         match action {
             RouterAction::Nothing => None,
             RouterAction::Stop => {
                 if expired {
                     log_warn!(
-                        "reconcile: no rules for {} s: stopping router; redirected flows still open will break",
+                        "reconcile: not needed for {} s: stopping router; redirected flows still open will break",
                         DRAIN_MAX.as_secs()
                     );
                 } else {
-                    log_info!("reconcile: no rules and no redirected flows left: stopping router");
+                    log_info!("reconcile: not needed and no redirected flows left: stopping router");
                 }
                 self.draining_since = None;
                 self.filters_failed = false;
@@ -1047,9 +1324,6 @@ impl Mover {
     /// Call it when rules or links changed. Only while the router runs: the
     /// new connections must be seen by it. (Anti-cheat mode does this itself.)
     fn run(&mut self, core: &EngineCore, routing: &Routing, exes: &mut ExeCache) {
-        if routing.router.is_none() {
-            return;
-        }
         // A rule that is new or changed to more than one connection: its
         // program's connections all go, to come back spread. Not at the
         // start, which would cut everything each time LanControl starts.
@@ -1064,6 +1338,9 @@ impl Mover {
             None => HashSet::new(),
         };
         self.targets = Some(now);
+        if routing.router.is_none() {
+            return;
+        }
         let conns: Vec<Conn> = self.net.connections().into_iter().filter(|c| c.remote.is_ipv4()).collect();
         self.closed.retain(|c| conns.contains(c));
         let mut moved = 0;
@@ -1075,6 +1352,24 @@ impl Mover {
             }
         }
         log_info!("rules or connections changed: {} open connection(s) checked, {moved} moved, {} rule(s) spread anew", conns.len(), respread.len());
+    }
+}
+
+/// How often and how long to [`align_udp`] after a change.
+const ALIGN_EVERY: Duration = Duration::from_millis(50);
+const ALIGN_FOR: Duration = Duration::from_secs(3);
+
+/// See [`EngineCore::align_udp`].
+fn align_udp(core: &mut EngineCore, routing: &mut Routing, exes: &mut ExeCache, send: &dyn Fn(UiEvent)) {
+    if routing.router.is_none() {
+        return;
+    }
+    let moved = core.align_udp(&direct::udp_sockets(), |pid| exes.get(pid), Instant::now());
+    if !moved.is_empty() {
+        log_info!("{} running UDP flow(s) switched to their rule's connection", moved.len());
+    }
+    if core.note_ports() {
+        routing.update_filters(core, send);
     }
 }
 
@@ -1108,10 +1403,12 @@ impl PhoneMeter {
 }
 
 /// How traffic is routed: with the driver, or, in Anti-cheat mode, without.
+/// The default connection the user chose is set the same way in both.
 struct Mode {
-    /// Some in Anti-cheat mode.
+    /// Some in Anti-cheat mode, and while the user chose a default.
     direct: Option<Direct<direct::Windows>>,
-    /// When to [`Direct::poll`].
+    anticheat: bool,
+    /// When to [`Direct::poll`]: in Anti-cheat mode.
     poll: Receiver<Instant>,
     /// The main connection could not be set.
     failed: bool,
@@ -1122,34 +1419,50 @@ struct Mode {
 impl Mode {
     /// Until [`apply`](Self::apply) is called, as without Anti-cheat mode.
     fn new() -> Mode {
-        Mode { direct: None, poll: never(), failed: false, main_lost: false }
+        Mode { direct: None, anticheat: false, poll: never(), failed: false, main_lost: false }
     }
 
-    /// Makes everything match `core`'s config and links. Call it whenever one
-    /// of them changed.
+    /// Makes everything match `core`'s config and links. Call it whenever the
+    /// config changed.
     fn apply(&mut self, core: &mut EngineCore, routing: &mut Routing, send: &dyn Fn(UiEvent)) {
-        if !core.config().anticheat_mode {
-            if self.direct.take().is_some() {
-                log_info!("Anti-cheat mode off");
-                *self = Mode::new();
-                reread_links(core, send);
-            }
-            if let Some(err) = routing.reconcile(core) {
-                send(UiEvent::Error(err));
+        self.set_main(core, routing, send);
+        if !self.anticheat
+            && let Some(err) = routing.reconcile(core)
+        {
+            send(UiEvent::Error(err));
+        }
+    }
+
+    /// The part of [`apply`](Self::apply) that goes by Windows' routes. Call
+    /// it when the links changed, if there is a `direct`.
+    fn set_main(&mut self, core: &mut EngineCore, routing: &mut Routing, send: &dyn Fn(UiEvent)) {
+        let anticheat = core.config().anticheat_mode;
+        if anticheat {
+            routing.stand_down(core);
+        }
+        if anticheat != std::mem::replace(&mut self.anticheat, anticheat) {
+            log_info!("Anti-cheat mode {}; driver loaded: {}", if anticheat { "on" } else { "off" }, direct::driver_loaded());
+            self.poll = if anticheat { tick(direct::POLL_EVERY) } else { never() };
+        }
+        if !anticheat && core.config().main_link.is_none() {
+            (self.failed, self.main_lost) = (false, false);
+            if self.direct.take().is_some() && reread_links(core, send) {
+                routing.update_filters(core, send);
             }
             return;
         }
-        routing.stand_down(core);
-        let direct = self.direct.get_or_insert_with(|| {
-            log_info!("Anti-cheat mode on; driver loaded: {}", direct::driver_loaded());
-            self.poll = tick(direct::POLL_EVERY);
-            Direct::new(direct::Windows::default(), routes_file())
-        });
-        let result = direct.update(core.config(), core.links(), Instant::now());
+        // The rules are the router's business, except in Anti-cheat mode.
+        let config = if anticheat {
+            core.config().clone()
+        } else {
+            Config { main_link: core.config().main_link.clone(), ..Config::default() }
+        };
+        let direct = self.direct.get_or_insert_with(|| Direct::new(direct::Windows::default(), routes_file()));
+        let result = direct.update(&config, core.links(), Instant::now());
         if let Err(e) = &result {
-            log_error!("Anti-cheat mode: {e}");
+            log_error!("the default connection could not be set: {e}");
             if !self.failed {
-                let text = format!("Couldn't change which connection everything uses: {e}. Windows' default is used.");
+                let text = format!("Couldn't change the default connection: {e}. Windows' default is used.");
                 send(UiEvent::Error(text));
             }
         }
@@ -1161,7 +1474,8 @@ impl Mode {
         // Another connection can be the default now, which rules go by if
         // none is chosen. An error is the same one again.
         if reread_links(core, send) {
-            let _ = direct.update(core.config(), core.links(), Instant::now());
+            let _ = direct.update(&config, core.links(), Instant::now());
+            routing.update_filters(core, send);
         }
     }
 }
@@ -1173,11 +1487,11 @@ fn main_notice(config: &Config, links: &[Link], lost: &mut bool) -> Option<Strin
     if now == std::mem::replace(lost, now) {
         return None;
     }
-    let name = link.flatten().map_or("Your main connection", |l| l.name.as_str());
+    let name = link.flatten().map_or("Your default connection", |l| l.name.as_str());
     Some(if now {
-        format!("{name} unavailable, everything uses Windows' default connection")
+        format!("{name} unavailable, using Windows' default connection")
     } else {
-        format!("{name} is used for everything")
+        format!("{name} is the default connection again")
     })
 }
 
@@ -1191,6 +1505,7 @@ fn reread_links(core: &mut EngineCore, send: &dyn Fn(UiEvent)) -> bool {
     let pinned = core.pinned_v6().lock().unwrap_or_else(|e| e.into_inner()).clone();
     match links::enumerate(&pinned) {
         Ok(list) if list != core.links() => {
+            log_links("links after a change of the routes", &list);
             core.on_links(list).into_iter().for_each(send);
             return true;
         }
@@ -1233,6 +1548,12 @@ fn run(config: Config, ui_tx: Sender<UiEvent>, cmd_rx: Receiver<Command>) {
     let mut phone_meter = PhoneMeter::default();
     let mut mover = Mover::default();
     mover.run(&core, &routing, &mut exes);
+    // Running UDP flows are aligned at once, and again and again for a while:
+    // a router that has only just started, or whose filter just changed, learns
+    // of them from their next packets.
+    align_udp(&mut core, &mut routing, &mut exes, send);
+    let mut aligning = tick(ALIGN_EVERY);
+    let mut align_until = Instant::now() + ALIGN_FOR;
     let ticker = tick(TICK);
     let mut next_stats = Instant::now() + STATS_EVERY;
     let mut last_counters = Counters::default();
@@ -1249,6 +1570,8 @@ fn run(config: Config, ui_tx: Sender<UiEvent>, cmd_rx: Receiver<Command>) {
                     core.set_config(cfg);
                     mode.apply(&mut core, &mut routing, send);
                     mover.run(&core, &routing, &mut exes);
+                    align_udp(&mut core, &mut routing, &mut exes, send);
+                    (aligning, align_until) = (tick(ALIGN_EVERY), Instant::now() + ALIGN_FOR);
                 }
                 Ok(Command::Quit) => {
                     log_info!("engine: quit requested");
@@ -1267,9 +1590,17 @@ fn run(config: Config, ui_tx: Sender<UiEvent>, cmd_rx: Receiver<Command>) {
                     routing.update_filters(&mut core, send);
                     events.into_iter().for_each(send);
                     if mode.direct.is_some() {
-                        mode.apply(&mut core, &mut routing, send);
+                        mode.set_main(&mut core, &mut routing, send);
+                    }
+                    if !mode.anticheat
+                        && routing.needed(&core) != routing.wanted
+                        && let Some(err) = routing.reconcile(&mut core)
+                    {
+                        send(UiEvent::Error(err));
                     }
                     mover.run(&core, &routing, &mut exes);
+                    align_udp(&mut core, &mut routing, &mut exes, send);
+                    (aligning, align_until) = (tick(ALIGN_EVERY), Instant::now() + ALIGN_FOR);
                 }
                 Ok(LinkEvent::Throughput(tp)) => send(core.on_throughput(tp)),
                 Err(_) => {
@@ -1293,6 +1624,13 @@ fn run(config: Config, ui_tx: Sender<UiEvent>, cmd_rx: Receiver<Command>) {
                     send(e);
                 }
             },
+            recv(aligning) -> _ => {
+                align_udp(&mut core, &mut routing, &mut exes, send);
+                core.undo_failed_switches(Instant::now()).into_iter().for_each(send);
+                if Instant::now() >= align_until {
+                    aligning = never();
+                }
+            },
             recv(mode.poll) -> _ => {
                 if let Some(direct) = &mut mode.direct {
                     direct.poll(Instant::now());
@@ -1314,6 +1652,15 @@ fn run(config: Config, ui_tx: Sender<UiEvent>, cmd_rx: Receiver<Command>) {
                     }
                 }
                 core.on_tick(Instant::now());
+                core.undo_failed_switches(Instant::now()).into_iter().for_each(send);
+                if routing.router.is_some() && core.note_ports() {
+                    routing.update_filters(&mut core, send);
+                }
+                // Such as one that the program had before the router started
+                // and was silent on: Windows tells of new ones only.
+                if core.take_undecided() {
+                    align_udp(&mut core, &mut routing, &mut exes, send);
+                }
                 phone_meter.poll(&core, &mut exes, send);
                 if routing.filters_failed {
                     routing.update_filters(&mut core, send);
@@ -1453,10 +1800,10 @@ mod tests {
         let mut lost = false;
         assert_eq!(main_notice(&phone, &[wifi(), tether(true)], &mut lost), None);
         let text = main_notice(&phone, &[wifi(), tether(false)], &mut lost).unwrap();
-        assert_eq!(text, "iPhone USB unavailable, everything uses Windows' default connection");
+        assert_eq!(text, "iPhone USB unavailable, using Windows' default connection");
         assert_eq!(main_notice(&phone, &[wifi()], &mut lost), None);
-        assert_eq!(main_notice(&phone, &[wifi(), tether(true)], &mut lost).unwrap(), "iPhone USB is used for everything");
-        assert!(main_notice(&phone, &[wifi()], &mut lost).unwrap().starts_with("Your main connection"));
+        assert_eq!(main_notice(&phone, &[wifi(), tether(true)], &mut lost).unwrap(), "iPhone USB is the default connection again");
+        assert!(main_notice(&phone, &[wifi()], &mut lost).unwrap().starts_with("Your default connection"));
         lost = false;
         assert_eq!(main_notice(&config(None), &[wifi()], &mut lost), None);
     }
@@ -1556,6 +1903,378 @@ mod tests {
 
     fn game() -> Option<PathBuf> {
         Some(PathBuf::from(GAME))
+    }
+
+    fn target(id: &str) -> Config {
+        Config { rules: vec![Rule::new(GAME, Target::Link(LinkId(id.into())))], ..Default::default() }
+    }
+
+    /// The router's address for a flow, `None` for the default link's own.
+    fn sent_from(c: &EngineCore, t: &FiveTuple) -> Option<IpAddr> {
+        match route_of(c, t).unwrap() {
+            Route::Redirect { rewritten_local, .. } => Some(rewritten_local),
+            Route::Default => None,
+        }
+    }
+
+    const MATCH: &str = "192.168.1.20:27015";
+
+    fn a_match() -> SocketEvent {
+        ev(1234, Proto::Udp, MATCH, "155.133.1.1:27020")
+    }
+
+    #[test]
+    fn a_running_match_goes_where_the_changed_rule_says_and_back() {
+        let wifi_id = wifi().id.0;
+        for bound in [MATCH, "0.0.0.0:27015", "[::]:27015"] {
+            let sockets = [(bound.parse().unwrap(), 1234)];
+            let mut c = core(target(&wifi_id), vec![wifi(), tether(true)]);
+            let m = a_match();
+            c.on_socket_event(m, game(), Instant::now());
+            assert_eq!(sent_from(&c, &m.tuple), None);
+            let phone = Some("172.20.10.2".parse().unwrap());
+            let home = Some("192.168.1.20".parse().unwrap());
+            // Each return to an address is from a port not used before.
+            let mut used = HashSet::from([m.tuple.local.port()]);
+            let steps = [
+                ("{TETHER}", phone, 1, false),
+                ("{TETHER}", phone, 0, false),
+                (wifi_id.as_str(), home, 1, true),
+                ("{TETHER}", phone, 1, true),
+                (wifi_id.as_str(), home, 1, true),
+            ];
+            for (to, from, moved, fresh) in steps {
+                c.set_config(target(to));
+                let got = c.align_udp(&sockets, |_| game(), Instant::now());
+                assert_eq!((got.len(), sent_from(&c, &m.tuple)), (moved, from), "{bound} to {to}");
+                let port = c.shared().flows.lock().unwrap().port(&m.tuple);
+                assert_eq!(port.is_some_and(|p| divert::FRESH_PORTS.contains(&p) && used.insert(p)), fresh, "{port:?}");
+                assert_eq!(c.align_udp(&sockets, |_| game(), Instant::now()).len(), 0, "once");
+            }
+            // Its rule paused: back to the default link.
+            c.set_config(target("{TETHER}"));
+            c.align_udp(&sockets, |_| game(), Instant::now());
+            let mut paused = c.config().clone();
+            paused.rules[0].paused = true;
+            c.set_config(paused);
+            assert_eq!(c.align_udp(&sockets, |_| game(), Instant::now()).len(), 1);
+            assert_eq!(sent_from(&c, &m.tuple), home);
+            assert!(c.has_udp_redirects(), "the router must stay for it");
+        }
+    }
+
+    /// Its peers must go on seeing one port, and no port of another program.
+    #[test]
+    fn the_flows_of_a_socket_that_comes_back_share_a_port() {
+        let wifi_id = wifi().id.0;
+        let mut c = core(target(&wifi_id), vec![wifi(), tether(true)]);
+        let flows = ["155.133.1.1:27020", "155.133.1.2:27020"].map(|to| ev(1234, Proto::Udp, MATCH, to));
+        for e in flows {
+            c.on_socket_event(e, game(), Instant::now());
+        }
+        // Every port but one is taken by other sockets.
+        let mut sockets: Vec<(SocketAddr, u32)> =
+            divert::FRESH_PORTS.filter(|p| *p != 48000).map(|p| (SocketAddr::new([0, 0, 0, 0].into(), p), 99)).collect();
+        sockets.push((MATCH.parse().unwrap(), 1234));
+        for to in ["{TETHER}", &wifi_id] {
+            c.set_config(target(to));
+            assert_eq!(c.align_udp(&sockets, |_| game(), Instant::now()).len(), 2);
+        }
+        let ports = flows.map(|e| c.shared().flows.lock().unwrap().port(&e.tuple));
+        assert_eq!(ports, [Some(48000); 2]);
+    }
+
+    /// A game server, as seen in a real match: it goes on with a client that
+    /// comes from an address it does not know, ignores one that comes back to
+    /// an address it left, and answers the last one it took.
+    struct Server {
+        client: Option<SocketAddr>,
+        known: HashSet<SocketAddr>,
+        follows: Follows,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Follows {
+        /// Goes on with a new address at once.
+        AtOnce,
+        /// Only when the game, which hears nothing any more, asks for it.
+        WhenAsked,
+        Never,
+    }
+
+    /// A match over the simulated connections: every packet goes through the
+    /// real filters, flow table and rewriting, once every 20 ms each way.
+    struct Match {
+        core: EngineCore,
+        server: Server,
+        now: Instant,
+        sockets: Vec<(SocketAddr, u32)>,
+        notices: Vec<String>,
+        /// Since the last time the server heard the game, and the reverse.
+        unheard: Duration,
+        deaf: Duration,
+        /// The longest of these there were, for [`Match::play`] to return.
+        worst: Duration,
+    }
+
+    const STEP: Duration = Duration::from_millis(20);
+    const SERVER: &str = "155.133.1.1:27020";
+
+    impl Match {
+        fn new(to: &str, links: Vec<Link>, follows: Follows) -> Match {
+            let mut core = core(target(to), links);
+            let now = Instant::now();
+            core.on_socket_event(a_match(), game(), now);
+            let server = Server { client: None, known: HashSet::new(), follows };
+            let sockets = vec![("0.0.0.0:27015".parse().unwrap(), 1234)];
+            let (unheard, deaf, worst) = Default::default();
+            Match { core, server, now, sockets, notices: Vec::new(), unheard, deaf, worst }
+        }
+
+        fn rule(&mut self, to: &str) {
+            self.core.set_config(target(to));
+        }
+
+        fn links(&mut self, links: Vec<Link>) {
+            self.core.on_links(links);
+            self.core.filters_applied(self.now);
+        }
+
+        fn carries(&self, ip: IpAddr) -> bool {
+            self.core.links().iter().any(|l| l.usable() && l.has_addr(ip))
+        }
+
+        /// Plays on. Returns the longest time either side heard nothing.
+        fn play(&mut self, time: Duration) -> Duration {
+            use crate::divert::logic::{Action, on_inbound, on_outbound};
+            use crate::packet::{checksums_valid, inbound_tuple, outbound_tuple};
+            use crate::testutil::build_v4_udp;
+            self.worst = Duration::ZERO;
+            let end = self.now + time;
+            while self.now < end {
+                self.now += STEP;
+                let now = self.now;
+                self.core.align_udp(&self.sockets, |_| game(), now);
+                self.core.note_ports();
+                for e in self.core.undo_failed_switches(now) {
+                    let UiEvent::Notice(text) = e else { panic!("{e:?}") };
+                    self.notices.push(text);
+                }
+                let links = self.core.links().to_vec();
+                let shared = self.core.shared().clone();
+                let held = shared.ports.lock().unwrap().clone();
+                let mut table = shared.flows.lock().unwrap();
+                (self.unheard, self.deaf) = (self.unheard + STEP, self.deaf + STEP);
+
+                let mut p = build_v4_udp("192.168.1.20", "155.133.1.1", 27015, 27020, b"move");
+                if divert::outbound_filter_matches(&links, &held, &p) {
+                    let a = on_outbound(&mut table, &mut p, now, &|id| links.iter().find(|l| l.id == *id).map(|l| l.if_index));
+                    let t = outbound_tuple(&p).unwrap();
+                    // Out the connection its address is on.
+                    if let Action::Send { if_index } = a {
+                        assert_eq!(if_index, links.iter().find(|l| l.has_addr(t.local.ip())).map(|l| l.if_index));
+                    }
+                    assert!(a != Action::Drop && checksums_valid(&p));
+                }
+                let from = outbound_tuple(&p).unwrap().local;
+                if self.carries(from.ip()) {
+                    let s = &mut self.server;
+                    let follows = match s.follows {
+                        Follows::AtOnce => !s.known.contains(&from),
+                        Follows::WhenAsked => self.deaf >= SECOND,
+                        Follows::Never => false,
+                    };
+                    if s.client.is_none() || follows {
+                        s.client = Some(from);
+                    }
+                    s.known.insert(from);
+                    if s.client == Some(from) {
+                        self.unheard = Duration::ZERO;
+                    }
+                }
+
+                let Some(client) = self.server.client.filter(|c| self.carries(c.ip())) else {
+                    self.worst = self.worst.max(self.unheard).max(self.deaf);
+                    continue;
+                };
+                let mut p = build_v4_udp("155.133.1.1", &client.ip().to_string(), 27020, client.port(), b"state");
+                if divert::inbound_filter_matches(&links, &held, &p) {
+                    let a = on_inbound(&mut table, &mut p, now);
+                    assert_ne!(a, Action::Drop);
+                    if a == Action::Cut {
+                        self.worst = self.worst.max(self.unheard).max(self.deaf);
+                        continue;
+                    }
+                    assert!(checksums_valid(&p));
+                }
+                drop(table);
+                let got = inbound_tuple(&p).unwrap();
+                if got.local == MATCH.parse().unwrap() {
+                    assert_eq!(got.remote, SERVER.parse().unwrap());
+                    self.deaf = Duration::ZERO;
+                }
+                self.worst = self.worst.max(self.unheard).max(self.deaf);
+            }
+            self.worst
+        }
+
+        fn client_ip(&self) -> String {
+            self.server.client.unwrap().ip().to_string()
+        }
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_match_goes_on_without_a_gap_however_often_it_is_switched() {
+        let wifi_id = wifi().id.0;
+        for first in ["{TETHER}", wifi_id.as_str()] {
+            let mut m = Match::new(first, vec![wifi(), tether(true)], Follows::AtOnce);
+            assert!(m.play(20 * SECOND) <= STEP);
+            for n in 0..20 {
+                let to_phone = (n % 2 == 0) == (first == wifi_id);
+                m.rule(if to_phone { "{TETHER}" } else { &wifi_id });
+                // Also when changed again at once, and after a long time.
+                let time = [20 * SECOND, STEP, 90 * SECOND, SECOND][n % 4];
+                assert!(m.play(time) <= STEP, "from {first}, switch {n}");
+                assert_eq!(m.client_ip() == "172.20.10.2", to_phone);
+            }
+            assert_eq!(m.notices, [""; 0]);
+        }
+    }
+
+    #[test]
+    fn a_match_outlives_the_phone() {
+        let wifi_id = wifi().id.0;
+        // On the phone when it goes, and already back at home.
+        for back_first in [false, true] {
+            for down in [vec![wifi()], vec![wifi(), tether(false)]] {
+                let mut m = Match::new(&wifi_id, vec![wifi(), tether(true)], Follows::AtOnce);
+                m.play(5 * SECOND);
+                m.rule("{TETHER}");
+                assert!(m.play(5 * SECOND) <= STEP);
+                if back_first {
+                    m.rule(&wifi_id);
+                    assert!(m.play(20 * SECOND) <= STEP);
+                }
+                for _ in 0..3 {
+                    m.links(down.clone());
+                    assert!(m.play(90 * SECOND) <= STEP, "without the phone, {back_first}");
+                    assert_eq!(m.client_ip(), "192.168.1.20");
+                    m.links(vec![wifi(), tether(true)]);
+                    assert!(m.play(20 * SECOND) <= STEP, "the phone is back, {back_first}");
+                    assert_eq!(m.client_ip() == "172.20.10.2", !back_first);
+                }
+            }
+        }
+    }
+
+    /// Its match is not lost, and the user hears why nothing changed.
+    #[test]
+    fn a_server_that_does_not_follow_keeps_its_client() {
+        let wifi_id = wifi().id.0;
+        for (from, to) in [("{TETHER}", wifi_id.as_str()), (&wifi_id, "{TETHER}")] {
+        let mut m = Match::new(from, vec![wifi(), tether(true)], Follows::Never);
+        m.play(5 * SECOND);
+        m.rule(to);
+        let gap = m.play(8 * SECOND);
+        assert!(gap > 3 * SECOND && gap < 5 * SECOND, "{gap:?}");
+        assert_eq!(m.notices.len(), 1, "{:?}", m.notices);
+        assert!(m.notices[0].contains("stays on"), "{:?}", m.notices);
+        assert!(m.play(120 * SECOND) <= STEP, "not tried again");
+        // Nor after a change that has nothing to do with it.
+        m.links(vec![wifi(), tether(true)]);
+        m.rule(to);
+        assert!(m.play(20 * SECOND) <= STEP);
+        // Asked for anew: one more try.
+        m.rule(from);
+        assert!(m.play(SECOND) <= STEP);
+        m.rule(to);
+        assert!(m.play(8 * SECOND) < 5 * SECOND);
+        assert_eq!(m.notices.len(), 2);
+        assert!(m.play(20 * SECOND) <= STEP);
+        }
+    }
+
+    /// As when a cable is pulled: the game must notice, not go on hearing its
+    /// server on the connection it left while the server no longer hears it.
+    #[test]
+    fn a_game_that_has_to_ask_its_server_does_so_in_time() {
+        let wifi_id = wifi().id.0;
+        for first in ["{TETHER}", wifi_id.as_str()] {
+            let mut m = Match::new(first, vec![wifi(), tether(true)], Follows::WhenAsked);
+            assert!(m.play(20 * SECOND) <= STEP);
+            for n in 0..10 {
+                let to_phone = (n % 2 == 0) == (first == wifi_id);
+                m.rule(if to_phone { "{TETHER}" } else { &wifi_id });
+                let gap = m.play(20 * SECOND);
+                assert!(gap < 2 * SECOND, "from {first}, switch {n}: {gap:?}");
+                assert_eq!(m.client_ip() == "172.20.10.2", to_phone);
+            }
+            assert_eq!(m.notices, [""; 0]);
+        }
+    }
+
+    /// The router started, or the phone was connected, during the match.
+    #[test]
+    fn a_running_match_that_nobody_decided_on_follows_its_rule() {
+        let mut c = core(target("{TETHER}"), vec![wifi(), tether(true)]);
+        let m = a_match().tuple;
+        c.shared().flows.lock().unwrap().insert_undecided(m, Instant::now());
+        assert!(c.take_undecided() && !c.take_undecided());
+        assert_eq!(c.align_udp(&[(MATCH.parse().unwrap(), 1234)], |_| game(), Instant::now()).len(), 1);
+        assert_eq!(sent_from(&c, &m), Some("172.20.10.2".parse().unwrap()));
+    }
+
+    #[test]
+    fn packets_are_only_looked_at_for_a_rule_off_the_default_link() {
+        let wifi_id = wifi().id.0;
+        let needs = |cfg: Config, links: Vec<Link>| core(cfg, links).needs_router();
+        let both = || vec![wifi(), tether(true)];
+        assert_eq!(needs(Config::default(), both()), Some(false));
+        assert_eq!(needs(target(&wifi_id), both()), Some(false));
+        assert_eq!(needs(target("{TETHER}"), both()), Some(true));
+        assert_eq!(needs(target("{GONE}"), both()), Some(true));
+        assert_eq!(needs(target("{TETHER}"), vec![tether(true)]), None, "no default now");
+        let spread = Target::Combined { links: vec![wifi().id, id("{TETHER}")], sticky_by_destination: false };
+        assert_eq!(needs(Config { rules: vec![Rule::new(GAME, spread)], ..Default::default() }, both()), Some(true));
+        let mut paused = target("{TETHER}");
+        paused.rules[0].paused = true;
+        assert_eq!(needs(paused, both()), Some(false));
+    }
+
+    /// Nothing but the rule's program is touched, and not for a connection
+    /// that is not there.
+    #[test]
+    fn a_running_match_is_left_alone_without_a_reason() {
+        let sockets = [(MATCH.parse().unwrap(), 1234)];
+        let other = || Some(PathBuf::from(r"C:\other.exe"));
+        let wifi_id = wifi().id.0;
+        for (exe, up, from, to) in [
+            (other(), true, wifi_id.as_str(), "{TETHER}"),
+            (None, true, wifi_id.as_str(), "{TETHER}"),
+            (game(), false, wifi_id.as_str(), "{TETHER}"),
+        ] {
+            let mut c = core(target(from), vec![wifi(), tether(up)]);
+            let m = a_match();
+            // Seen without its program: it went the default way.
+            c.on_socket_event(m, None, Instant::now());
+            c.set_config(target(to));
+            assert!(c.align_udp(&sockets, |_| exe.clone(), Instant::now()).is_empty(), "{exe:?} {up}");
+            assert_eq!(sent_from(&c, &m.tuple), None);
+        }
+        // One of the rule's connections already.
+        let mut c = core(target("{TETHER}"), vec![wifi(), tether(true)]);
+        let m = a_match();
+        c.on_socket_event(m, game(), Instant::now());
+        let both = Target::Combined { links: vec![wifi().id, id("{TETHER}")], sticky_by_destination: false };
+        c.set_config(Config { rules: vec![Rule::new(GAME, both)], ..Default::default() });
+        assert!(c.align_udp(&sockets, |_| game(), Instant::now()).is_empty());
+        // Started by the peer, which waits for replies from the same address.
+        let mut c = core(target(&wifi_id), vec![wifi(), tether(true)]);
+        c.on_socket_event(SocketEvent { accepted: true, ..m }, None, Instant::now());
+        c.set_config(target("{TETHER}"));
+        assert!(c.align_udp(&sockets, |_| game(), Instant::now()).is_empty());
     }
 
     #[test]
@@ -2257,7 +2976,7 @@ mod tests {
                 };
                 let captured = |by: &[Link], t: &FiveTuple| {
                     let (l, r) = (t.local.ip().to_string(), t.remote.ip().to_string());
-                    divert::outbound_filter_matches(by, &crate::testutil::build_v4_tcp(&l, &r, t.local.port(), 443, b""))
+                    divert::outbound_filter_matches(by, &divert::Ports::default(), &crate::testutil::build_v4_tcp(&l, &r, t.local.port(), 443, b""))
                 };
                 let earlier = connect(&c);
                 let was_out = out;
@@ -2290,7 +3009,7 @@ mod tests {
                     assert!(captured(out, t), "outbound not captured: {t:?}, {}", what());
                     let (r, l) = (t.remote.ip().to_string(), rewritten_local.to_string());
                     let reply = crate::testutil::build_v4_tcp(&r, &l, 443, t.local.port(), b"");
-                    assert!(divert::inbound_filter_matches(inb, &reply), "replies not captured: {t:?}, {}", what());
+                    assert!(divert::inbound_filter_matches(inb, &divert::Ports::default(), &reply), "replies not captured: {t:?}, {}", what());
                 }
             }
         }
@@ -2403,10 +3122,12 @@ mod tests {
 
     #[test]
     fn routing_state_table() {
-        assert_eq!(routing_state(true, true), RoutingState::On);
-        assert_eq!(routing_state(true, false), RoutingState::Idle, "draining after the last rule went");
-        assert_eq!(routing_state(false, false), RoutingState::Idle);
-        assert_eq!(routing_state(false, true), RoutingState::Stopped);
+        assert_eq!(routing_state(true, true, true), RoutingState::On);
+        assert_eq!(routing_state(true, true, false), RoutingState::On, "draining");
+        assert_eq!(routing_state(false, true, false), RoutingState::On, "all on the default link already");
+        assert_eq!(routing_state(true, false, false), RoutingState::Idle, "draining after the last rule went");
+        assert_eq!(routing_state(false, false, false), RoutingState::Idle);
+        assert_eq!(routing_state(false, true, true), RoutingState::Stopped);
     }
 
     #[test]

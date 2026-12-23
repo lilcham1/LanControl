@@ -6,6 +6,7 @@
 
 use crate::autostart::windows_dir;
 use crate::com::Com;
+use crate::config::{Rule, Target};
 use crate::procs::{RunningProgram, normalize_path};
 use crate::winupdate;
 use std::collections::{HashSet, VecDeque};
@@ -50,6 +51,12 @@ pub struct App {
 }
 
 impl App {
+    /// A rule for all that this is.
+    pub fn rule(&self, target: Target) -> Rule {
+        let name = (self.kind != Kind::Program).then(|| self.name.clone());
+        Rule { name, folder: self.folder.clone(), ..Rule::new(&self.program, target) }
+    }
+
     fn has(&self, program: &str) -> bool {
         match &self.folder {
             Some(folder) => is_in(program, folder),
@@ -92,6 +99,32 @@ pub fn list(installed: &[App], running: Vec<RunningProgram>) -> Vec<App> {
     }
     out.extend(others);
     out.sort_by_cached_key(|a| (a.kind, a.name.to_lowercase()));
+    out
+}
+
+/// Of [`list`], what the user would call a running app: games, and all with a
+/// window. `windows` has the programs with a window (normalized paths). Not
+/// Windows' own programs, nor the helpers of an app that is listed.
+pub fn important(installed: &[App], running: Vec<RunningProgram>, windows: &HashSet<String>) -> Vec<App> {
+    let system = windows_dir().ok();
+    let own = std::env::current_exe().map(|p| normalize_path(&p)).unwrap_or_default();
+    let mut out = list(installed, running);
+    // Steam's window is that of a helper in a folder below. Its games can be
+    // there too, and those are no helpers.
+    let helps = |path: &str, app: &App| {
+        app.kind == Kind::App
+            && !path.contains(r"\steamapps\")
+            && app.program.parent().is_some_and(|folder| folder.parent().is_some() && is_in(path, folder))
+    };
+    out.retain(|a| {
+        let path = normalize_path(&a.program);
+        a.running
+            && path != own
+            && !system.as_ref().is_some_and(|s| is_in(&path, s))
+            && (a.kind == Kind::Game || windows.iter().any(|w| a.has(w) || helps(w, a)))
+    });
+    let apps: Vec<App> = out.iter().filter(|a| a.kind == Kind::App).cloned().collect();
+    out.retain(|a| a.kind != Kind::Program || !apps.iter().any(|app| helps(&normalize_path(&a.program), app)));
     out
 }
 

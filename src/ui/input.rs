@@ -4,6 +4,7 @@
 use crate::ui::editor::EditorStep;
 use crate::ui::notices::NoticeId;
 use eframe::egui::{Event, Key, PointerButton, Pos2, RawInput};
+use std::path::PathBuf;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetDoubleClickTime, VK_DELETE, VK_ESCAPE, VK_N, VK_RETURN, VK_SPACE,
 };
@@ -24,6 +25,8 @@ pub(super) struct Scene {
     /// The list of programs that used phone data is open.
     pub phone_apps: bool,
     pub rules: usize,
+    /// The apps that run.
+    pub running: Vec<PathBuf>,
     pub notices: Vec<NoticeId>,
 }
 
@@ -234,6 +237,7 @@ mod tests {
             assert_eq!(h.focused().as_deref(), Some("No"), "{key:?}");
 
             let mut h = window(two_rules());
+            h.invoke("Settings");
             focus(&mut h, ADD);
             assert_eq!(hold(&mut h, Modifiers::NONE, key), [UiAction::AddRule], "{key:?}");
             assert_eq!(step(&h), Some(EditorStep::Program), "{key:?}");

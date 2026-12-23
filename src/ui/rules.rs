@@ -1,14 +1,16 @@
-//! The rules table: which program uses which connections.
+//! The list of apps: those with a rule and the connections they use, then the
+//! others that run now.
 
-use crate::config::Rule;
+use crate::apps::App;
+use crate::config::{Config, Rule, Target};
 use crate::ui::icons::{Glyph, IconCache, glyph_for, paint_glyph};
 use crate::ui::model::{self, Chip, LinkState, RemoveQuestion, Status};
 use crate::ui::theme::{self, Palette};
-use crate::ui::views::{FocusOn, UiAction, ViewState, WindowState, add_rule_button};
-use crate::ui::widgets::{IconButton, card, dashed_outline, elided, icon_button, in_rect, key_pressed, name_text, program_icon};
+use crate::ui::views::{FocusOn, UiAction, ViewState, WindowState};
+use crate::ui::widgets::{IconButton, card, dashed_outline, elided, follow_focus, icon_button, in_rect, key_pressed, name_text, program_icon};
 use eframe::egui::{
-    self, Align, Button, Color32, Galley, Key, Label, Layout, Mesh, Modifiers, Painter, PointerButton, Rect, Response,
-    RichText, Role, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
+    self, Align, Button, Color32, CursorIcon, Galley, Key, Label, Layout, Mesh, Modifiers, Painter, PointerButton, Popup,
+    Rect, Response, RichText, Role, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
 use std::sync::Arc;
 
@@ -29,6 +31,8 @@ const CHIP_GAP: f32 = 6.0;
 const CHIP_MAX_WIDTH: f32 = 190.0;
 const CHIP_PADDING: f32 = 10.0;
 const CHIP_ICON: f32 = 16.0;
+/// The small arrow of a chip that opens a menu.
+const CARET: f32 = 8.0;
 
 pub(super) fn rules(
     ui: &mut Ui,
@@ -40,16 +44,21 @@ pub(super) fn rules(
 ) {
     let rules = &s.config.rules;
     let asking = w.confirm_delete.index(rules);
-    if rules.is_empty() {
-        return empty(ui, &mut w.focus, p, out);
+    let running = w.running.iter().flatten().enumerate();
+    let others: Vec<(usize, &App)> = running.filter(|(_, a)| !has_rule(a, s.config)).collect();
+    if rules.is_empty() && others.is_empty() {
+        return empty(ui, w.running.is_none(), p);
     }
+    let divider = |ui: &Ui| {
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+    };
     card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
         for (i, rule) in rules.iter().enumerate() {
             if i > 0 {
-                let y = ui.cursor().top();
-                ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+                divider(ui);
             }
             let asked = if asking == Some(i) { Some(&mut w.confirm_delete) } else { None };
             let here = |f: &mut FocusOn| *f == FocusOn::Edit(i) || *f == FocusOn::Bin(i);
@@ -57,6 +66,7 @@ pub(super) fn rules(
             match ui.push_id(i, |ui| rule_row(ui, rule, s, icons, asked, focus, p)).inner {
                 Some(Clicked::Edit) => out.push(UiAction::EditRule(i)),
                 Some(Clicked::Pause) => out.push(UiAction::PauseRule(i, !rule.paused)),
+                Some(Clicked::Switch(link)) => out.push(UiAction::SwitchRule(i, link)),
                 Some(Clicked::Bin { by_key }) => w.confirm_delete.open(i, rule, by_key),
                 Some(Clicked::Yes) => {
                     if w.confirm_delete.by_key() {
@@ -69,33 +79,76 @@ pub(super) fn rules(
                 None => {}
             }
         }
+        for (n, (i, app)) in others.iter().enumerate() {
+            if n > 0 || !rules.is_empty() {
+                divider(ui);
+            }
+            // By its program: the list changes while a menu is open.
+            match ui.push_id(&app.program, |ui| app_row(ui, app, s, icons, p)).inner {
+                Some(Picked::Link(link)) => out.push(UiAction::UseLink(*i, link)),
+                Some(Picked::Several) => out.push(UiAction::AddRuleFor(*i)),
+                None => {}
+            }
+        }
     });
     ui.label(RichText::new("All other programs use Windows' default connection.").small().color(p.text_muted));
 }
 
-fn empty(ui: &mut Ui, focus: &mut Option<FocusOn>, p: &Palette, out: &mut Vec<UiAction>) {
+/// Whether a rule, perhaps a paused one, is for `app`: then that is its row.
+fn has_rule(app: &App, config: &Config) -> bool {
+    config.closest_rule(&app.program).is_some()
+}
+
+fn empty(ui: &mut Ui, looking: bool, p: &Palette) {
     card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.vertical_centered(|ui| {
-            // Low enough for the button to be in sight in a window that opens
-            // at its default size.
             ui.add_space(12.0);
             let (badge, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
             ui.painter().circle_filled(badge.center(), badge.width() / 2.0, theme::tint(p.accent, p.card));
             paint_glyph(ui.painter(), Rect::from_center_size(badge.center(), Vec2::splat(20.0)), Glyph::Program, p.accent);
-            let text = "No rules yet — every program uses Windows' default connection.";
-            ui.label(RichText::new(text).size(15.0));
-            ui.add_space(2.0);
-            ui.spacing_mut().button_padding = vec2(22.0, 7.0);
-            add_rule_button(ui, focus, p, out);
+            ui.label(RichText::new(if looking { LOOKING } else { NOTHING_RUNS }).size(15.0));
             ui.add_space(10.0);
         });
     });
 }
 
+const LOOKING: &str = "Looking for running apps…";
+const NOTHING_RUNS: &str = "Open a game or an app and it shows up here.";
+
+/// An app without a rule: its icon and name, and a button to pick what it
+/// uses.
+fn app_row(ui: &mut Ui, app: &App, s: &ViewState, icons: &mut IconCache, p: &Palette) -> Option<Picked> {
+    let width = ui.available_width();
+    let program_width = (width * PROGRAM_SHARE).round();
+    let (row, _) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::hover());
+    let at = |left: f32, size: Vec2| Rect::from_min_size(pos2(row.left() + left, row.center().y - size.y / 2.0), size);
+    let icon = if ui.is_rect_visible(row) { icons.get(ui.ctx(), &app.program) } else { None };
+    program_icon(ui.painter(), at(0.0, Vec2::splat(PROGRAM_ICON)), icon, p);
+    let left = PROGRAM_ICON + GAP;
+    in_rect(ui, at(left, vec2(program_width - left, ROW_HEIGHT)), Layout::left_to_right(Align::Center), |ui| {
+        let text = Label::new(name_text(&app.name)).truncate().show_tooltip_when_elided(false);
+        ui.add(text).on_hover_text(app.program.display().to_string());
+    });
+    paint_glyph(ui.painter(), at(program_width + GAP, Vec2::splat(ARROW)), Glyph::ArrowRight, p.text_muted);
+    let item = Item::default(ui, p);
+    let rect = at(program_width + ARROW + 2.0 * GAP, vec2(item.width, CHIP_HEIGHT));
+    item.paint(ui.painter(), rect, p);
+    let button = ui.interact(rect, ui.scope_id().with("chip"), Sense::click());
+    let blocked = app.strict_anticheat && !s.config.anticheat_mode;
+    let picked = menu_of(ui, &button, &item, |ui| pick_menu(ui, None, blocked, s, p));
+    button.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}: {DEFAULT}", app.name)));
+    button.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("Click to pick a connection for {}", app.name));
+    picked
+}
+
+const DEFAULT: &str = "Default connection";
+
 enum Clicked {
     Pause,
     Edit,
+    /// To the link with this index.
+    Switch(usize),
     /// `by_key`: not with the pointer, so the focus has to move along.
     Bin { by_key: bool },
     Yes,
@@ -120,7 +173,8 @@ fn rule_row(
     let room = width - chips_left - GAP - BUTTONS * ICON_BUTTON;
 
     let (chips, combined) = model::rule_chips(&rule.target, s.links);
-    let mut items: Vec<Item> = chips.iter().map(|c| Item::chip(ui, c, rule.paused, s, room, p)).collect();
+    // The chip of a rule for one connection is a button to pick another.
+    let mut items: Vec<Item> = chips.iter().map(|c| Item::chip(ui, c, rule.paused, !combined, s, room, p)).collect();
     if combined {
         items.push(Item::tag(ui, "Combined", p));
     }
@@ -165,6 +219,7 @@ fn rule_row(
 
     let usable = chips.iter().any(|c| c.state == LinkState::Usable);
     let question_left = row.right() - QUESTION_WIDTH;
+    let (mut switched, mut chip_focus) = (None, false);
     for (n, (item, (line, left))) in items.iter().zip(places).enumerate() {
         let top = row.center().y - chips_height / 2.0 + line as f32 * (CHIP_HEIGHT + CHIP_GAP);
         let rect = Rect::from_min_size(pos2(row.left() + chips_left + left, top.round()), vec2(item.width, CHIP_HEIGHT));
@@ -175,7 +230,14 @@ fn rule_row(
             item.paint(ui.painter(), rect, p);
         }
         if !covered {
-            let resp = ui.interact(rect, ui.scope_id().with(("chip", n)), Sense::hover());
+            let sense = if item.menu { Sense::click() } else { Sense::hover() };
+            let resp = ui.interact(rect, ui.scope_id().with(("chip", n)), sense);
+            if item.menu {
+                chip_focus |= resp.has_focus();
+                if let Some(Picked::Link(i)) = menu_of(ui, &resp, item, |ui| pick_menu(ui, Some(&rule.target), false, s, p)) {
+                    switched = Some(i);
+                }
+            }
             match chips.get(n) {
                 Some(chip) => describe_chip(resp, chip, item, &name, usable, rule.paused, s),
                 None => describe_tag(resp, &item.galley, &name, rule.paused, s),
@@ -183,6 +245,9 @@ fn rule_row(
         }
     }
 
+    if let Some(link) = switched {
+        return Some(Clicked::Switch(link));
+    }
     if let Some(question) = question {
         return remove_question(ui, row, &name, question, p);
     }
@@ -208,7 +273,7 @@ fn rule_row(
         return Some(Clicked::Bin { by_key: bin.has_focus() || !bin.clicked_by(PointerButton::Primary) });
     }
     // The row has the focus if one of its buttons does.
-    if ui.is_enabled() && (pause.has_focus() || edit.has_focus() || bin.has_focus()) && key_pressed(ui, Modifiers::NONE, Key::Delete) {
+    if ui.is_enabled() && (chip_focus || pause.has_focus() || edit.has_focus() || bin.has_focus()) && key_pressed(ui, Modifiers::NONE, Key::Delete) {
         return Some(Clicked::Bin { by_key: true });
     }
     if pause.clicked() {
@@ -275,6 +340,68 @@ fn remove_question(
     None
 }
 
+// ---- switching ----
+
+/// What was picked in the menu of a connection.
+enum Picked {
+    /// The link with this index.
+    Link(usize),
+    /// To pick more than one in the panel.
+    Several,
+}
+
+/// Shows that `button`, drawn as `item`, is one, and its menu once it is open.
+fn menu_of(ui: &Ui, button: &Response, item: &Item, menu: impl FnOnce(&mut Ui) -> Option<Picked>) -> Option<Picked> {
+    follow_focus(button);
+    if button.hovered() || button.has_focus() {
+        let line = Stroke::new(if button.has_focus() { 2.0 } else { 1.0 }, item.color);
+        ui.painter().rect_stroke(button.rect, theme::BUTTON_RADIUS, line, StrokeKind::Inside);
+    }
+    Popup::menu(button).show(menu).and_then(|shown| shown.inner)
+}
+
+/// The connections that can be used now, with a mark at the one of the rule's
+/// `target`, which does nothing. Without a rule there is also "More than one".
+/// `blocked`: it cannot have a rule now, and the menu only says why.
+fn pick_menu(ui: &mut Ui, target: Option<&Target>, blocked: bool, s: &ViewState, p: &Palette) -> Option<Picked> {
+    ui.set_width(MENU_WIDTH);
+    let note = |ui: &mut Ui, text: &str| {
+        ui.add(Label::new(RichText::new(text).small().color(p.text_muted)).wrap());
+    };
+    if blocked {
+        note(ui, BLOCKED);
+        return None;
+    }
+    let mut picked = None;
+    let mut choice = |ui: &mut Ui, own: bool, text: String, what: Picked| {
+        if ui.add(Button::selectable(own, text).min_size(vec2(MENU_WIDTH, 28.0))).clicked() {
+            picked = (!own).then_some(what);
+            ui.close();
+        }
+    };
+    let usable = || s.links.iter().enumerate().filter(|(_, l)| l.usable());
+    for (i, link) in usable() {
+        let own = target.is_some_and(|t| *t == Target::Link(link.id.clone()));
+        choice(ui, own, format!("Use {}", link.name), Picked::Link(i));
+    }
+    if target.is_none() && usable().count() > 1 {
+        choice(ui, false, "Use more than one…".into(), Picked::Several);
+    }
+    note(ui, match () {
+        _ if usable().count() < 2 => "No other connection can be used now.",
+        _ if s.config.anticheat_mode => SWITCHES_ANTICHEAT,
+        _ => SWITCHES,
+    });
+    picked
+}
+
+const MENU_WIDTH: f32 = 220.0;
+const SWITCHES: &str = "Switches at once. A match in progress moves too and may freeze or reconnect for a moment.";
+const SWITCHES_ANTICHEAT: &str =
+    "In Anti-cheat mode this moves downloads and web traffic. Games use the connection after Everything uses.";
+const BLOCKED: &str = "This game's anti-cheat may not accept LanControl's network driver. \
+                       Turn on Anti-cheat mode in the settings (the gear at the top) first.";
+
 // ---- chips ----
 
 /// A connection's chip, or the "Combined" tag after the last one.
@@ -284,6 +411,8 @@ struct Item {
     color: Color32,
     look: Look,
     width: f32,
+    /// It opens a menu.
+    menu: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -297,23 +426,31 @@ enum Look {
 impl Item {
     /// `chip` in its connection's colour, or grey in a paused rule, at most
     /// `room` wide.
-    fn chip(ui: &Ui, chip: &Chip, paused: bool, s: &ViewState, room: f32, p: &Palette) -> Item {
+    fn chip(ui: &Ui, chip: &Chip, paused: bool, menu: bool, s: &ViewState, room: f32, p: &Palette) -> Item {
         let (color, look) = match chip.state {
             LinkState::Usable if paused => (p.text_muted, Look::Chip),
             LinkState::Usable => (s.hues.color(&chip.id, ui.visuals().dark_mode), Look::Chip),
             LinkState::Down | LinkState::Missing => (p.text_muted, Look::Dashed),
         };
         let glyph = s.links.iter().find(|l| l.id == chip.id).map(|l| glyph_for(l.kind));
-        let around = 2.0 * CHIP_PADDING + if glyph.is_some() { CHIP_ICON + CHIP_GAP } else { 0.0 };
+        let around = 2.0 * CHIP_PADDING + if glyph.is_some() { CHIP_ICON + CHIP_GAP } else { 0.0 }
+            + if menu { CARET + CHIP_GAP } else { 0.0 };
         let font = egui::FontId::proportional(13.0);
         let galley = elided(ui, &chip.label, font, color, room.min(CHIP_MAX_WIDTH) - around);
-        Item { width: (galley.size().x + around).ceil(), galley, glyph, color, look }
+        Item { width: (galley.size().x + around).ceil(), galley, glyph, color, look, menu }
+    }
+
+    /// For an app without a rule.
+    fn default(ui: &Ui, p: &Palette) -> Item {
+        let galley = ui.painter().layout_no_wrap(DEFAULT.into(), egui::FontId::proportional(13.0), p.text_muted);
+        let width = (galley.size().x + 2.0 * CHIP_PADDING + CARET + CHIP_GAP).ceil();
+        Item { width, galley, glyph: None, color: p.text_muted, look: Look::Chip, menu: true }
     }
 
     fn tag(ui: &Ui, text: &str, p: &Palette) -> Item {
         let font = egui::TextStyle::Small.resolve(ui.style());
         let galley = ui.painter().layout_no_wrap(text.into(), font, p.text_muted);
-        Item { width: galley.size().x.ceil() + 2.0, galley, glyph: None, color: p.text_muted, look: Look::Tag }
+        Item { width: galley.size().x.ceil() + 2.0, galley, glyph: None, color: p.text_muted, look: Look::Tag, menu: false }
     }
 
     fn paint(&self, painter: &Painter, rect: Rect, p: &Palette) {
@@ -331,6 +468,11 @@ impl Item {
             let icon = Rect::from_min_size(pos2(left, rect.center().y - CHIP_ICON / 2.0), Vec2::splat(CHIP_ICON));
             paint_glyph(painter, icon, glyph, self.color);
             left += CHIP_ICON + CHIP_GAP;
+        }
+        if self.menu {
+            let c = pos2(rect.right() - CHIP_PADDING - CARET / 2.0, rect.center().y);
+            let points = [vec2(-3.5, -1.5), vec2(0.0, 2.0), vec2(3.5, -1.5)].map(|d| c + d);
+            painter.add(Shape::line(points.to_vec(), Stroke::new(1.5, self.color)));
         }
         let text = pos2(left, rect.center().y - self.galley.size().y / 2.0);
         painter.galley(text, self.galley.clone(), self.color);
@@ -363,7 +505,9 @@ fn describe_chip(resp: Response, chip: &Chip, item: &Item, program: &str, others
         LinkState::Down => (", not connected", format!("{} is not connected.", chip.label)),
         LinkState::Missing => ("", "This connection is no longer on this PC.".into()),
     };
-    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{}{state}", chip.label)));
+    let role = if item.menu { Role::Button } else { Role::Label };
+    resp.widget_info(|| WidgetInfo::labeled(role, true, format!("{}{state}", chip.label)));
+    let resp = if item.menu { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
     if chip.state != LinkState::Usable {
         resp.on_hover_text(match (s.status, others) {
             (Status::SteppedAside, _) => format!("{why} {}", not_routing(program)),
@@ -371,6 +515,8 @@ fn describe_chip(resp: Response, chip: &Chip, item: &Item, program: &str, others
             (_, true) => format!("{why} Until it is back, {program} uses the other connections of this rule."),
             (_, false) => format!("{why} Until it is back, {program} uses Windows' default connection."),
         });
+    } else if item.menu {
+        resp.on_hover_text(format!("{}: click to switch {program} to another connection", chip.label));
     } else if item.galley.elided {
         resp.on_hover_text(&chip.label);
     }
@@ -405,7 +551,7 @@ mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    const ADD: &str = "+  Add rule";
+    const GEAR: &str = "Settings";
     const REMOVE_ONE: &str = "Remove the rule for one.exe";
     const REMOVE_TWO: &str = "Remove the rule for two.exe";
     const EDIT_TWO: &str = "Edit the rule for two.exe";
@@ -427,7 +573,7 @@ mod tests {
 
         /// The places of the chips whose label starts with `label`.
         fn chips(&mut self, label: &str) -> Vec<Rect> {
-            let top = self.places("RULES")[0].bottom();
+            let top = self.places("APPS")[0].bottom();
             self.nodes().into_iter().filter(|(l, r)| l.starts_with(label) && r.top() > top).map(|(_, r)| r).collect()
         }
 
@@ -489,6 +635,29 @@ mod tests {
     fn edit_names_the_rule_of_its_row() {
         let mut h = two();
         assert_eq!(h.press_button(EDIT_TWO), [UiAction::EditRule(1)]);
+    }
+
+    #[test]
+    fn a_click_on_the_connection_switches_to_another() {
+        let links = vec![link(1, "Ethernet", true), link(2, "iPhone", true), link(3, "Wi-Fi", false)];
+        let one = Target::Link(LinkId("{1}".into()));
+        let mut h = Harness::new(WINDOW_SIZE, links, vec![rule("a.exe", one), rule("b.exe", combined([1, 2]))]);
+        let chip = h.chips("Ethernet")[0].center();
+        assert_eq!(h.click_at(chip), []);
+        h.node("Use Ethernet");
+        assert!(h.places("Use Wi-Fi").is_empty(), "it is not connected");
+        let to = UiAction::SwitchRule(0, 1);
+        assert_eq!(h.click("Use iPhone", 0), [to]);
+        assert!(h.places("Use iPhone").is_empty(), "the menu closes");
+        h.react(vec![to]);
+        // Its own one again changes nothing.
+        let chip = h.chips("iPhone")[0].center();
+        h.click_at(chip);
+        assert_eq!(h.click("Use iPhone", 0), []);
+        // Combined rules are changed in the panel.
+        let chip = h.chips("iPhone")[1].center();
+        h.click_at(chip);
+        assert!(h.places("Use iPhone").is_empty());
     }
 
     #[test]
@@ -639,10 +808,10 @@ mod tests {
     }
 
     #[test]
-    fn after_a_removal_the_focus_goes_to_the_next_rule_or_to_add_rule() {
+    fn after_a_removal_the_focus_goes_to_the_next_rule_or_to_the_settings() {
         let mut h = two();
         h.config.rules.push(rule("three.exe", combined([1])));
-        for (remove, then) in [(REMOVE_TWO, "Remove the rule for three.exe"), ("Remove the rule for three.exe", ADD), (REMOVE_ONE, ADD)] {
+        for (remove, then) in [(REMOVE_TWO, "Remove the rule for three.exe"), ("Remove the rule for three.exe", GEAR), (REMOVE_ONE, GEAR)] {
             while h.focused().as_deref() != Some(remove) {
                 h.press(Key::Tab);
             }
@@ -669,7 +838,7 @@ mod tests {
         let top = h.places("LanControl")[0].bottom();
         let fold = h.size[1];
         let eye = "Show IP addresses";
-        for (key, start, want) in [(Key::Tab, eye, ["Other adapters (2)", ADD]), (Key::ArrowUp, REMOVE_TWO, [ADD, "Other adapters (2)"])] {
+        for (key, start, want) in [(Key::Tab, eye, ["Other adapters (2)", REMOVE_ONE]), (Key::ArrowUp, REMOVE_TWO, [REMOVE_ONE, "Other adapters (2)"])] {
             while h.focused().as_deref() != Some(start) {
                 h.press(Key::Tab);
             }
@@ -680,8 +849,14 @@ mod tests {
                 if name.starts_with("Settings") || name == "Minimize" {
                     break;
                 }
-                let rect = h.node(&name);
-                assert!(rect.top() > top && rect.bottom() < fold, "{key:?}: {name} at {rect:?}");
+                // A connection's button is called as its card above.
+                let places = if name.starts_with("Adapter") {
+                    h.nodes().into_iter().filter(|(l, _)| *l == name).map(|(_, r)| r).collect()
+                } else {
+                    vec![h.node(&name)]
+                };
+                let seen_whole = places.iter().any(|r| r.top() > top && r.bottom() < fold);
+                assert!(seen_whole, "{key:?}: {name} at {places:?}");
                 seen.push(name);
             }
             for want in want {
@@ -707,7 +882,7 @@ mod tests {
         let rules = vec![rule("a.exe", to(1)), rule("b.exe", to(2)), rule("c.exe", to(3)), rule("d.exe", to(9)), rule("e.exe", combined([1, 9]))];
         let mut h = Harness::new([760.0, 900.0], links, rules);
         let ethernet = h.chips("Ethernet")[0];
-        assert_eq!(h.tooltip(ethernet), [""; 0]);
+        assert_eq!(h.tooltip(ethernet), ["Ethernet: click to switch a.exe to another connection"]);
         let default = "Windows' default connection";
         for (label, why, instead) in [
             ("Wi-Fi, not connected", "Wi-Fi is not connected.", format!("b.exe uses {default}")),
@@ -800,15 +975,75 @@ mod tests {
         let links = (1..=4).map(|n| link(n, &format!("Adapter {n}"), n < 4)).collect();
         let mut h = Harness::new(WINDOW_SIZE, links, Vec::new());
         let fold = h.size[1] - 14.0;
-        assert!(h.node("+  Add rule").bottom() < fold);
+        assert!(h.places(NOTHING_RUNS)[0].bottom() < fold);
         h.config.rules = (1..=3).map(|n| rule(&format!("p{n}.exe"), combined([1, 2]))).collect();
         assert!(h.node("Remove the rule for p3.exe").bottom() < fold);
     }
 
     #[test]
-    fn the_empty_state_says_what_happens_and_offers_a_rule() {
+    fn the_empty_state_says_how_apps_get_there() {
         let mut h = Harness::new(WINDOW_SIZE, vec![link(1, "Wi-Fi", true)], Vec::new());
-        assert_eq!(h.places("No rules yet — every program uses Windows' default connection.").len(), 1);
-        assert_eq!(h.click("+  Add rule", 0), [UiAction::AddRule]);
+        assert_eq!(h.places(NOTHING_RUNS).len(), 1);
+        h.window.running = None;
+        assert_eq!(h.places(LOOKING).len(), 1);
+    }
+
+    fn running(name: &str, program: &str, folder: Option<&str>, strict_anticheat: bool) -> App {
+        let kind = if folder.is_some() { crate::apps::Kind::Game } else { crate::apps::Kind::Program };
+        App { name: name.into(), program: program.into(), folder: folder.map(Into::into), kind, running: true, strict_anticheat }
+    }
+
+    #[test]
+    fn a_running_app_gets_its_connection_with_two_clicks() {
+        let links = vec![link(1, "Ethernet", true), link(2, "iPhone", true)];
+        let mut h = Harness::new(WINDOW_SIZE, links, vec![rule(r"C:\one.exe", combined([1, 2]))]);
+        h.window.running = Some(vec![
+            running("one.exe", r"C:\one.exe", None, false),
+            running("Dota 2", r"D:\dota\dota2.exe", Some(r"D:\dota"), false),
+            running("Strict", r"D:\strict\s.exe", Some(r"D:\strict"), true),
+            running("chat.exe", r"C:\chat.exe", None, false),
+        ]);
+        assert_eq!(h.places("one.exe").len(), 1, "its rule is its row");
+        let dota = "Dota 2: Default connection";
+        assert!(h.node("Edit the rule for one.exe").bottom() < h.node(dota).top());
+        h.press_button(dota);
+        let actions = h.click("Use iPhone", 0);
+        assert_eq!(actions, [UiAction::UseLink(1, 1)]);
+        h.react(actions);
+        let file = rule(r"D:\dota\dota2.exe", Target::Link(LinkId("{2}".into())));
+        assert_eq!(h.config.rules[1], Rule { name: Some("Dota 2".into()), folder: Some(r"D:\dota".into()), ..file });
+        assert!(h.places("Dota 2").len() == 1 && !h.nodes().iter().any(|(l, _)| l == dota));
+
+        h.press_button("Strict: Default connection");
+        assert!(h.places("Use iPhone").is_empty() && h.places(BLOCKED).len() == 1);
+        h.window.use_link(2, &h.links[1], &mut h.config);
+        assert_eq!(h.config.rules.len(), 2);
+        h.press(Key::Escape);
+
+        h.press_button("chat.exe: Default connection");
+        let actions = h.click("Use more than one…", 0);
+        assert_eq!(actions, [UiAction::AddRuleFor(3)]);
+        h.react(actions);
+        let editor = &h.window.editor.as_ref().unwrap().editor;
+        assert_eq!((editor.step, editor.program.as_deref()), (crate::ui::editor::EditorStep::Connection, Some(Path::new(r"C:\chat.exe"))));
+    }
+
+    #[test]
+    fn a_connection_is_picked_with_the_keyboard() {
+        let mut h = Harness::new(WINDOW_SIZE, vec![link(1, "Ethernet", true), link(2, "iPhone", true)], Vec::new());
+        h.window.running = Some(vec![running("chat.exe", r"C:\chat.exe", None, false)]);
+        let to = |h: &mut Harness, label: &str| {
+            for _ in 0..40 {
+                if h.focused().as_deref() == Some(label) {
+                    return;
+                }
+                h.press(Key::Tab);
+            }
+            panic!("no Tab reaches {label}");
+        };
+        to(&mut h, "chat.exe: Default connection");
+        h.press(Key::Enter);
+        to(&mut h, "Use iPhone");
+        assert_eq!(h.press(Key::Enter), [UiAction::UseLink(0, 1)]);
     }
 }

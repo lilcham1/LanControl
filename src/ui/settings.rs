@@ -1,4 +1,4 @@
-//! The settings, behind the gear in the header: starting with Windows,
+//! The settings, behind the gear in the header: adding a rule, starting with Windows,
 //! Anti-cheat mode, updates and the log folder.
 
 use crate::ui::anticheat::mode_switch;
@@ -41,6 +41,11 @@ fn menu(ui: &mut Ui, s: &ViewState, w: &mut WindowState, p: &Palette, out: &mut 
     ui.spacing_mut().item_spacing.y = 6.0;
     let muted = |text: &str| Label::new(RichText::new(text).small().color(p.text_muted)).wrap();
     ui.add_space(4.0);
+    let hint = "For a program that is not in the list of apps (Ctrl+N)";
+    if quiet_button(ui, "+  Add rule", p).on_hover_text(hint).clicked() {
+        out.push(UiAction::AddRule);
+        ui.close();
+    }
     let mut on = s.config.start_with_windows;
     if switch(ui, &mut on, "Start with Windows", p).clicked() {
         out.push(UiAction::SetAutostart(on));
@@ -106,7 +111,7 @@ mod tests {
         assert_eq!(h.places("LanControl 9.0.0 is out").len(), 1);
         assert_eq!(h.click("Download 9.0.0", 0), [UiAction::OpenDownload]);
         h.invoke("Settings, update available");
-        for what in ["Start with Windows", "Anti-cheat mode", "Download 9.0.0", "Check for updates", "Open log folder"] {
+        for what in ["+  Add rule", "Start with Windows", "Anti-cheat mode", "Download 9.0.0", "Check for updates", "Open log folder"] {
             let rect = h.node(what);
             assert!(rect.left() >= 0.0 && rect.right() <= h.size[0] && rect.bottom() <= h.size[1], "{rect:?}: {what}");
         }

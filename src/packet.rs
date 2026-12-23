@@ -215,6 +215,25 @@ pub fn rewrite_destination(pkt: &mut [u8], new: IpAddr) -> Result<(), RewriteErr
     rewrite(pkt, new, false)
 }
 
+/// Replaces the port next to the address that [`rewrite_source`] (`source`)
+/// or [`rewrite_destination`] replaces, fixing the checksum incrementally.
+pub fn rewrite_port(pkt: &mut [u8], new: u16, source: bool) -> Result<(), RewriteError> {
+    let p = parse(pkt)?;
+    let (at, csum) = (p.l4 + if source { 0 } else { 2 }, p.csum_off());
+    let old = [pkt[at], pkt[at + 1]];
+    pkt[at..at + 2].copy_from_slice(&new.to_be_bytes());
+    let c = u16::from_be_bytes([pkt[csum], pkt[csum + 1]]);
+    let udp = p.proto == Proto::Udp;
+    if !(udp && !p.v6 && c == 0) {
+        let c = match update_checksum(c, &old, &new.to_be_bytes()) {
+            0 if udp => 0xFFFF,
+            c => c,
+        };
+        pkt[csum..csum + 2].copy_from_slice(&c.to_be_bytes());
+    }
+    Ok(())
+}
+
 /// Lowers the MSS option of a TCP SYN or SYN-ACK to `max`, fixing the TCP
 /// checksum. Returns whether it changed anything. A connection moved to
 /// another link was set up for the first link's packet size; this keeps both
@@ -391,6 +410,21 @@ mod tests {
         let t = outbound_tuple(&p).unwrap();
         assert_eq!(t.proto, Proto::Udp);
         assert_eq!(t.remote, sa("8.8.8.8:53"));
+    }
+
+    #[test]
+    fn a_new_port_keeps_checksums_valid() {
+        for mut p in [
+            build_v4_udp("192.168.1.20", "8.8.8.8", 5353, 53, b"query"),
+            build_v6_udp("2001:db8::1", "2001:db8::2", 5353, 53, b"abc"),
+            build_v4_udp_no_checksum("192.168.1.20", "8.8.8.8", 5353, 53, b"x"),
+        ] {
+            rewrite_port(&mut p, 47001, true).unwrap();
+            rewrite_port(&mut p, 40001, false).unwrap();
+            assert!(checksums_valid(&p));
+            let t = outbound_tuple(&p).unwrap();
+            assert_eq!((t.local.port(), t.remote.port()), (47001, 40001));
+        }
     }
 
     #[test]

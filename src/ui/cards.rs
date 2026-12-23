@@ -5,11 +5,11 @@ use crate::ui::address::{self, Addresses};
 use crate::ui::icons::{glyph_for, paint_glyph};
 use crate::ui::model;
 use crate::ui::theme::{self, Palette};
-use crate::ui::views::ViewState;
+use crate::ui::views::{UiAction, ViewState};
 use crate::ui::widgets::{badge_label, card, follow_focus, in_rect, name_text};
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{
-    self, Align, CollapsingHeader, Color32, Galley, Label, Layout, Mesh, Painter, Pos2, Rect, Response, RichText, Role,
+    self, Align, Button, CollapsingHeader, Color32, Galley, Label, Layout, Mesh, Painter, Pos2, Rect, Response, RichText, Role,
     Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
 use std::sync::Arc;
@@ -57,7 +57,7 @@ fn card_rects(area: Rect, n: usize) -> Vec<Rect> {
         .collect()
 }
 
-pub(super) fn connections(ui: &mut Ui, s: &ViewState, addresses: Addresses, p: &Palette) {
+pub(super) fn connections(ui: &mut Ui, s: &ViewState, addresses: Addresses, p: &Palette, out: &mut Vec<UiAction>) {
     let (shown, other) = model::partition_links(s.links, s.config);
     if shown.is_empty() {
         let text = if other.is_empty() { "Looking for network connections…" } else { "No network connection" };
@@ -76,7 +76,7 @@ pub(super) fn connections(ui: &mut Ui, s: &ViewState, addresses: Addresses, p: &
         for (l, rect) in shown.into_iter().zip(rects) {
             let color = s.hues.color(&l.id, ui.visuals().dark_mode);
             let mut cell = ui.new_child(UiBuilder::new().id_salt(&l.id.0).max_rect(rect));
-            connection_card(&mut cell, l, s, addresses, color, p);
+            out.extend(connection_card(&mut cell, l, s, addresses, color, p));
         }
     }
     if !other.is_empty() {
@@ -108,7 +108,15 @@ fn chevron(painter: &Painter, center: Pos2, openness: f32, color: Color32) {
 
 /// Fills `ui`'s rectangle with the card of one connection. `color` is its
 /// own colour; a connection that cannot be used now is drawn grey.
-fn connection_card(ui: &mut Ui, link: &Link, s: &ViewState, addresses: Addresses, color: Color32, pal: &Palette) {
+fn connection_card(
+    ui: &mut Ui,
+    link: &Link,
+    s: &ViewState,
+    addresses: Addresses,
+    color: Color32,
+    pal: &Palette,
+) -> Option<UiAction> {
+    let mut action = None;
     let history = s.history.series(&link.id);
     let rect = ui.max_rect();
     let fill = if ui.rect_contains_pointer(rect) { pal.card_hover } else { pal.card };
@@ -138,9 +146,7 @@ fn connection_card(ui: &mut Ui, link: &Link, s: &ViewState, addresses: Addresses
             ("Down", pal.text_muted)
         };
         badge_label(ui, state, state_color, pal);
-        if link.is_default {
-            badge_label(ui, "Default", pal.accent, pal);
-        }
+        action = default_control(ui, link, s, pal);
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             // The badge already says that it is down.
             let address = if link.up { addresses.of(link) } else { "No address".into() };
@@ -154,6 +160,37 @@ fn connection_card(ui: &mut Ui, link: &Link, s: &ViewState, addresses: Addresses
     let peak = history.iter().copied().max().unwrap_or(0);
     ui.interact(graph, ui.scope_id().with("graph"), Sense::hover())
         .on_hover_text(format!("Download in the last {} seconds, up to {} Mbps", model::HISTORY, model::fmt_mbps(peak)));
+    action
+}
+
+const MAKE_DEFAULT: &str = "Make default";
+const IS_DEFAULT: &str = "Every program without a rule uses this connection.";
+const LET_WINDOWS: &str = "You chose this connection for every program without a rule. Click to let Windows choose again.";
+
+/// Says that `link` is the default connection, or makes it that.
+fn default_control(ui: &mut Ui, link: &Link, s: &ViewState, p: &Palette) -> Option<UiAction> {
+    let chosen = s.config.main_link.as_ref() == Some(&link.id);
+    if link.is_default && !chosen {
+        badge_label(ui, "Default", p.accent, p).on_hover_text(IS_DEFAULT);
+        return None;
+    }
+    if !link.usable() {
+        return None;
+    }
+    let small = |text: &str, color| Button::new(RichText::new(text).small().color(color)).small();
+    if link.is_default {
+        let resp = ui.add(small("Default  ×", p.accent).fill(theme::tint(p.accent, p.card))).on_hover_text(LET_WINDOWS);
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Let Windows choose the default connection"));
+        follow_focus(&resp);
+        return resp.clicked().then_some(UiAction::ClearMainLink);
+    }
+    let phone = if crate::usage::is_phone(link) { " This uses your phone's data." } else { "" };
+    let hint = format!("Use {} for every program without a rule, also those that run now.{phone}", link.name);
+    let resp = ui.add(small(MAKE_DEFAULT, p.text_muted)).on_hover_text(hint);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Make {} the default connection", link.name)));
+    follow_focus(&resp);
+    let index = s.links.iter().position(|l| l.id == link.id)?;
+    resp.clicked().then_some(UiAction::SetMainLink(index))
 }
 
 /// An address as [`Addresses::of`] gives it.
@@ -325,7 +362,7 @@ mod tests {
         let cards_end = last + SPARKLINE_HEIGHT + CARD_PADDING_Y;
         let other = h.places("Other adapters (3)")[0];
         assert!(other.top() > cards_end, "{other:?}, cards end at {cards_end}");
-        assert!(h.places("RULES")[0].top() > other.bottom());
+        assert!(h.places("APPS")[0].top() > other.bottom());
     }
 
     #[test]
@@ -339,6 +376,24 @@ mod tests {
         h.config.rules.clear();
         assert_eq!((count(&mut h, "Wi-Fi"), count(&mut h, "Down")), (0, 0));
         assert_eq!(count(&mut h, "Other adapters (1)"), 1);
+    }
+
+    #[test]
+    fn a_card_makes_its_connection_the_default_and_gives_the_choice_back() {
+        let down = Link { is_default: false, ..link(3, "Cable", false) };
+        for size in [WINDOW_SIZE, WINDOW_MIN_SIZE] {
+            let mut h = Harness::new(size, vec![link(1, "Ethernet", true), link(2, "iPhone", true), down.clone()], Vec::new());
+            assert_eq!((h.places("Default").len(), h.places(MAKE_DEFAULT).len()), (1, 1), "none for one that is down");
+            let at = h.places(MAKE_DEFAULT)[0].center();
+            assert_eq!(h.click_at(at), [UiAction::SetMainLink(1)]);
+            h.react(vec![UiAction::SetMainLink(1)]);
+            (h.links[0].is_default, h.links[1].is_default) = (false, true);
+            assert_eq!((h.places("Default").len(), h.places(MAKE_DEFAULT).len()), (0, 1));
+            let at = h.places("Default  ×")[0].center();
+            assert_eq!(h.click_at(at), [UiAction::ClearMainLink]);
+            h.react(vec![UiAction::ClearMainLink]);
+            assert_eq!(h.config.main_link, None);
+        }
     }
 
     #[test]

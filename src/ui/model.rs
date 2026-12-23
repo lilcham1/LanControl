@@ -78,11 +78,11 @@ pub enum Status {
 }
 
 /// `reported` is the engine's last report; `None` before the first one. The
-/// engine stays ready while all `rules` are paused, so it calls that "on".
+/// engine has nothing to do while all `rules` are paused, as without any.
 pub fn status(reported: Option<RoutingState>, rules: &[Rule]) -> Status {
     match reported {
         None => Status::Starting,
-        Some(RoutingState::On) if !rules.is_empty() && rules.iter().all(|r| r.paused) => Status::AllPaused,
+        Some(RoutingState::On | RoutingState::Idle) if !rules.is_empty() && rules.iter().all(|r| r.paused) => Status::AllPaused,
         Some(RoutingState::On) => Status::RoutingOn,
         Some(RoutingState::Idle) => Status::NoRules,
         Some(RoutingState::Stopped) => Status::SteppedAside,
@@ -512,6 +512,7 @@ mod tests {
         let rules = [paused.clone(), on];
         assert_eq!(status(Some(RoutingState::On), &rules), Status::RoutingOn);
         assert_eq!(status(Some(RoutingState::On), &rules[..1]), Status::AllPaused);
+        assert_eq!(status(Some(RoutingState::Idle), &rules[..1]), Status::AllPaused);
         assert_eq!(status(Some(RoutingState::On), &[]), Status::RoutingOn);
         assert_eq!(status(Some(RoutingState::Idle), &[]), Status::NoRules);
         assert_eq!(status(Some(RoutingState::Stopped), &[paused]), Status::SteppedAside);

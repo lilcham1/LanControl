@@ -112,11 +112,22 @@ pub struct Shared {
     pub links: RwLock<Vec<Link>>,
     /// A rule sends Steam out another link than the default: see [`dns`].
     pub steam_leaves_default: AtomicBool,
+    /// Ports that the filters name.
+    pub ports: Mutex<Ports>,
+}
+
+/// Ports of sockets whose flows were switched.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ports {
+    /// [`FlowTable::held_ports`]
+    pub held: Vec<u16>,
+    /// [`FlowTable::left_ports`]
+    pub left: Vec<u16>,
 }
 
 impl Shared {
     pub fn new(links: Vec<Link>) -> Shared {
-        Shared { flows: Mutex::new(FlowTable::new()), links: RwLock::new(links), steam_leaves_default: AtomicBool::new(false) }
+        Shared { flows: Mutex::new(FlowTable::new()), links: RwLock::new(links), steam_leaves_default: AtomicBool::new(false), ports: Mutex::default() }
     }
 
     fn flows(&self) -> MutexGuard<'_, FlowTable> {
@@ -637,6 +648,8 @@ fn count_outbound(stats: &Stats, action: Action, pkt: &[u8]) {
         Action::Pass => add(&stats.passed, 1),
         Action::Send { .. } => add(&stats.rewritten, 1),
         Action::Drop => redirect_dropped(&stats.dropped, "outbound", pkt),
+        // Only for inbound packets.
+        Action::Cut => {}
     }
 }
 
@@ -964,7 +977,7 @@ impl IfMemo {
 /// Applies an action to a packet's address and bytes. Returns false for Drop.
 fn finish(pkt: &mut [u8], addr: &mut WINDIVERT_ADDRESS, action: Action, memo: &IfMemo) -> bool {
     match action {
-        Action::Drop => false,
+        Action::Drop | Action::Cut => false,
         Action::Pass => true,
         Action::Send { if_index } => {
             let v6 = addr.ipv6();
@@ -1173,28 +1186,78 @@ fn bypass_clauses(links: &[Link]) -> String {
     s
 }
 
+/// Source ports for UDP flows that come back to an address they left: the
+/// peer can still have a dead session for the old port. Below Windows' own
+/// range for programs (49152 and up).
+pub const FRESH_PORTS: std::ops::RangeInclusive<u16> = 47000..=48999;
+
+/// Most ports named in a filter; with more, all UDP is captured.
+const HELD_MAX: usize = 32;
+
+#[cfg(test)]
+fn build_filters(links: &[Link]) -> Filters {
+    build_filters_for(links, &Ports::default())
+}
+
 /// Outbound: packets from the default link's addresses, except to
 /// destinations that [`bypasses_router`]. Inbound: packets to
-/// every non-default usable link's addresses. Every address of a link
+/// every non-default usable link's addresses, and UDP to [`FRESH_PORTS`] of the
+/// default one's. Every address of a link
 /// counts ([`Link::addrs`]): IPv6 temporary addresses carry most IPv6
 /// traffic. With no non-default usable link nothing can be redirected, so
-/// neither handle is opened.
-fn build_filters(links: &[Link]) -> Filters {
+/// neither handle is opened, but for `held`: the ports of sockets whose flows
+/// were given another source port, which the peer would else lose. Inbound
+/// also what still comes to the ports in `left` of the default link.
+fn build_filters_for(links: &[Link], ports: &Ports) -> Filters {
+    let held = &ports.held;
     let Some(default) = links.iter().find(|l| l.is_default && l.usable()) else {
         return Filters::default();
     };
     let others = inbound_destinations(links);
     if others.is_empty() {
-        return Filters { default_if: default.if_index, ..Filters::default() };
+        let none = Filters { default_if: default.if_index, ..Filters::default() };
+        if held.is_empty() || default.addrs().next().is_none() {
+            return none;
+        }
+        let clause = |f4, f6| default.addrs().map(|a| addr_clause(f4, f6, a)).collect::<Vec<_>>().join(" or ");
+        // A filter can only be so long.
+        let ports = if held.len() <= HELD_MAX {
+            let each: Vec<String> = held.iter().map(|p| format!("udp.SrcPort == {p}")).collect();
+            format!(" and ({})", each.join(" or "))
+        } else {
+            String::new()
+        };
+        return Filters {
+            outbound: Some(format!(
+                "outbound and !loopback and udp and ({}){ports}{}",
+                clause("ip.SrcAddr", "ipv6.SrcAddr"),
+                bypass_clauses(links)
+            )),
+            inbound: Some(format!(
+                "inbound and udp and udp.DstPort >= {} and udp.DstPort <= {} and ({})",
+                FRESH_PORTS.start(),
+                FRESH_PORTS.end(),
+                clause("ip.DstAddr", "ipv6.DstAddr")
+            )),
+            ..none
+        };
     }
     let src: Vec<String> =
         outbound_sources(links).into_iter().map(|a| addr_clause("ip.SrcAddr", "ipv6.SrcAddr", a)).collect();
+    let (from, to) = (FRESH_PORTS.start(), FRESH_PORTS.end());
+    let fresh = match default.addrs().map(|a| addr_clause("ip.DstAddr", "ipv6.DstAddr", a)).collect::<Vec<_>>() {
+        own if own.is_empty() => String::new(),
+        own => {
+            let left: String = ports.left.iter().take(HELD_MAX).map(|p| format!(" or udp.DstPort == {p}")).collect();
+            format!(" or (udp and ((udp.DstPort >= {from} and udp.DstPort <= {to}){left}) and ({}))", own.join(" or "))
+        }
+    };
     let dst: Vec<String> = others.iter().map(|a| addr_clause("ip.DstAddr", "ipv6.DstAddr", *a)).collect();
     Filters {
         outbound: (!src.is_empty()).then(|| {
             format!("outbound and !loopback and (tcp or udp) and ({}){}", src.join(" or "), bypass_clauses(links))
         }),
-        inbound: Some(format!("inbound and (((tcp or udp) and ({})) or ({}))", dst.join(" or "), dns::FILTER)),
+        inbound: Some(format!("inbound and (((tcp or udp) and ({})){fresh} or ({}))", dst.join(" or "), dns::FILTER)),
         default_if: default.if_index,
     }
 }
@@ -1202,14 +1265,14 @@ fn build_filters(links: &[Link]) -> Filters {
 /// Whether the outbound filter built for `links` captures `packet`, by the
 /// WinDivert DLL's own filter evaluation (no driver, no handle).
 #[cfg(test)]
-pub(crate) fn outbound_filter_matches(links: &[Link], packet: &[u8]) -> bool {
-    filter_matches(build_filters(links).outbound, true, packet)
+pub(crate) fn outbound_filter_matches(links: &[Link], ports: &Ports, packet: &[u8]) -> bool {
+    filter_matches(build_filters_for(links, ports).outbound, true, packet)
 }
 
 /// The same for the inbound filter.
 #[cfg(test)]
-pub(crate) fn inbound_filter_matches(links: &[Link], packet: &[u8]) -> bool {
-    filter_matches(build_filters(links).inbound, false, packet)
+pub(crate) fn inbound_filter_matches(links: &[Link], ports: &Ports, packet: &[u8]) -> bool {
+    filter_matches(build_filters_for(links, ports).inbound, false, packet)
 }
 
 #[cfg(test)]
@@ -1408,7 +1471,7 @@ impl PendingBox {
         // later packets of those flows would wait behind them for ever.
         let _sent = Sent { p: self, keys: out.iter().map(|(held, _)| *held.key()).collect() };
         for (held, action) in &mut out {
-            if *action == Action::Drop {
+            if matches!(action, Action::Drop | Action::Cut) {
                 redirect_dropped(&ctx.stats.dropped, "held", &held.data);
             }
             if finish(&mut held.data, &mut held.addr, *action, &ctx.memo)
@@ -1737,6 +1800,7 @@ fn start_inbound(filter: &str, ctx: &Ctx) -> Result<Worker, DivertError> {
                     Action::Pass => {}
                     Action::Send { .. } => add(&c.stats.in_rewritten, 1),
                     Action::Drop => redirect_dropped(&c.stats.in_dropped, "inbound", pkt),
+                    Action::Cut => {}
                 }
                 out.borrow_mut().push(pkt, addr, a, &c.memo);
             },
@@ -1969,7 +2033,8 @@ impl Inner {
         if let Some(why) = self.ctx.fail.reason() {
             return (FilterUpdate::failed(DivertError::Tripped(why)), old);
         }
-        let want = build_filters(links);
+        let ports = self.ctx.shared.ports.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let want = build_filters_for(links, &ports);
         if want.default_if != st.filters.default_if {
             log_info!("default interface {} -> {}", st.filters.default_if, want.default_if);
             self.ctx.memo.remember(false, (want.default_if, 0));
@@ -2102,8 +2167,9 @@ mod tests {
         assert_eq!(e.for_user(), e.to_string());
     }
 
-    fn inbound(addrs: &str) -> String {
-        format!("inbound and (((tcp or udp) and ({addrs})) or ({}))", dns::FILTER)
+    fn inbound(addrs: &str, own: &str) -> String {
+        let fresh = format!("udp and ((udp.DstPort >= 47000 and udp.DstPort <= 48999)) and ({own})");
+        format!("inbound and (((tcp or udp) and ({addrs})) or ({fresh}) or ({}))", dns::FILTER)
     }
 
     fn link(id: &str, if_index: u32, v4: Option<&str>, v6: Option<&str>, is_default: bool) -> Link {
@@ -2139,9 +2205,25 @@ mod tests {
         );
         assert_eq!(
             f.inbound.as_deref(),
-            Some(&*inbound("ip.DstAddr == 172.20.10.2 or ip.DstAddr == 10.0.0.5 or ipv6.DstAddr == 2001:db8:1::5"))
+            Some(&*inbound("ip.DstAddr == 172.20.10.2 or ip.DstAddr == 10.0.0.5 or ipv6.DstAddr == 2001:db8:1::5",
+                "ip.DstAddr == 192.168.1.20 or ipv6.DstAddr == 2001:db8::20"))
         );
         assert_eq!(f.default_if, 7);
+    }
+
+    #[test]
+    fn of_the_default_links_own_packets_only_answers_to_our_ports_come_in() {
+        let links =
+            [link("eth", 7, Some("192.168.1.20"), None, true), link("tether", 16, Some("172.20.10.2"), None, false)];
+        let udp = |port| crate::testutil::build_v4_udp("155.133.1.1", "192.168.1.20", 27020, port, b"x");
+        let left = Ports { left: vec![27015], ..Ports::default() };
+        for (port, caught) in [(27015, true), (27016, false), (47000, true)] {
+            assert_eq!(inbound_filter_matches(&links, &left, &udp(port)), caught, "{port}");
+        }
+        for (port, caught) in [(46999, false), (47000, true), (48999, true), (49000, false), (27015, false)] {
+            assert_eq!(inbound_filter_matches(&links, &Ports::default(), &udp(port)), caught, "{port}");
+        }
+        assert!(!inbound_filter_matches(&links, &Ports::default(), &crate::testutil::build_v4_tcp("1.1.1.1", "192.168.1.20", 443, 47001, b"")));
     }
 
     #[test]
@@ -2163,7 +2245,8 @@ mod tests {
             f.inbound.as_deref(),
             Some(
                 &*inbound("ip.DstAddr == 172.20.10.2 or ipv6.DstAddr == 2a00:1::cccc or \
-                 ipv6.DstAddr == 2a00:1::2")
+                 ipv6.DstAddr == 2a00:1::2", "ip.DstAddr == 192.168.1.20 or ipv6.DstAddr == 2001:db8::bbbb or \
+                 ipv6.DstAddr == 2001:db8::1 or ipv6.DstAddr == 2001:db8::aaaa")
             )
         );
     }
@@ -2269,7 +2352,7 @@ mod tests {
             l.v6_other = many(b);
             links.push(l);
         }
-        let f = build_filters(&links);
+        let f = build_filters_for(&links, &Ports { left: (1..=100).collect(), ..Ports::default() });
         compile(f.outbound.as_deref().unwrap(), WinDivertLayer::Network).unwrap();
         compile(f.inbound.as_deref().unwrap(), WinDivertLayer::Network).unwrap();
         compile(socket::FILTER, WinDivertLayer::Socket).unwrap();
@@ -2299,6 +2382,33 @@ mod tests {
         let links = vec![link("eth", 7, Some("192.168.1.20"), None, true), down, no_gw];
         let f = build_filters(&links);
         assert_eq!(f, Filters { outbound: None, inbound: None, default_if: 7 });
+    }
+
+    #[test]
+    fn alone_the_default_link_is_captured_only_for_moved_games() {
+        let mut eth = link("eth", 7, Some("192.168.1.20"), Some("2001:db8::20"), true);
+        eth.v4_prefix = 24;
+        let links = [eth];
+        let udp = |sport| build_v4_udp(HOME, "155.133.1.1", sport, 27020, b"x");
+        let tcp = build_v4_tcp(HOME, "155.133.1.1", 27015, 443, b"");
+        assert!(!outbound_filter_matches(&links, &Ports::default(), &udp(27015)));
+        for (held, other) in [(vec![27015, 27016], false), ((27000..27100).collect(), true)] {
+            let held = Ports { held, ..Ports::default() };
+            assert!(outbound_filter_matches(&links, &held, &udp(27015)));
+            assert_eq!(outbound_filter_matches(&links, &held, &udp(50000)), other, "a long list");
+            assert!(!outbound_filter_matches(&links, &held, &tcp));
+            assert!(!outbound_filter_matches(&links, &held, &build_v4_udp(HOME, "192.168.1.1", 27015, 53, b"x")));
+            for (port, caught) in [(47001, true), (27015, false)] {
+                let answer = build_v4_udp("155.133.1.1", HOME, 27020, port, b"x");
+                assert_eq!(inbound_filter_matches(&links, &held, &answer), caught);
+            }
+        }
+        // The longest there can be: every address and port.
+        let mut eth = links[0].clone();
+        eth.v6_other = (1..crate::links::MAX_V6_PER_LINK_PINNED as u16).map(|i| std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 1, i)).collect();
+        let f = build_filters_for(&[eth], &Ports { held: (1..=HELD_MAX as u16).collect(), ..Ports::default() });
+        compile(f.outbound.as_deref().unwrap(), WinDivertLayer::Network).unwrap();
+        compile(f.inbound.as_deref().unwrap(), WinDivertLayer::Network).unwrap();
     }
 
     #[test]

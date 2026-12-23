@@ -2079,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "lancontrol"
-version = "1.5.3"
+version = "1.7.2"
 dependencies = [
  "crossbeam-channel",
  "ctrlc",

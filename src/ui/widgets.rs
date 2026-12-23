@@ -55,13 +55,14 @@ pub(super) fn dashed_outline(rect: Rect, radius: u8, stroke: Stroke) -> Vec<Shap
 }
 
 /// A small label on a faint fill of its own colour.
-pub(super) fn badge_label(ui: &mut Ui, text: &str, color: Color32, p: &Palette) {
+pub(super) fn badge_label(ui: &mut Ui, text: &str, color: Color32, p: &Palette) -> Response {
     let font = TextStyle::Small.resolve(ui.style());
     let galley = ui.painter().layout_no_wrap(text.into(), font, color);
     let (rect, resp) = ui.allocate_exact_size(galley.size() + vec2(14.0, 4.0), Sense::hover());
     ui.painter().rect_filled(rect, theme::BUTTON_RADIUS, theme::tint(color, p.card));
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
     resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
+    resp
 }
 
 /// The main action of a place: filled with the accent colour.

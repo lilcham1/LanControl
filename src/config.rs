@@ -85,7 +85,7 @@ pub struct Config {
     /// Route without the WinDivert driver; see [`crate::direct`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub anticheat_mode: bool,
-    /// What everything uses in Anti-cheat mode; Windows' default if `None`.
+    /// What programs without a rule use; Windows' choice if `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub main_link: Option<LinkId>,
     /// Warn when the phone has used this much in a month.

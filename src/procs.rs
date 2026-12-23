@@ -1,17 +1,22 @@
 //! Process and path helpers.
 
 use crate::winupdate;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, WS_EX_TOOLWINDOW,
+};
+use windows::core::BOOL;
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -205,6 +210,31 @@ pub fn running_programs() -> Vec<RunningProgram> {
     }
     out.sort_by_key(|p| p.name.to_lowercase());
     out
+}
+
+/// The programs (normalized paths) that have a window the user can see or has
+/// minimized.
+pub fn programs_with_windows() -> HashSet<String> {
+    unsafe extern "system" fn note(window: HWND, pids: LPARAM) -> BOOL {
+        let mut cloaked = 0u32;
+        let mut pid = 0u32;
+        // SAFETY: `pids` is the set below, which outlives the enumeration;
+        // the other pointers are to locals of the sizes given.
+        unsafe {
+            let tool = GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+            // Windows hides the windows of suspended Store apps this way.
+            let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&raw mut cloaked).cast(), size_of::<u32>() as u32);
+            if IsWindowVisible(window).as_bool() && !tool && cloaked == 0 && GetWindowTextLengthW(window) > 0 {
+                GetWindowThreadProcessId(window, Some(&mut pid));
+                (*(pids.0 as *mut HashSet<u32>)).insert(pid);
+            }
+        }
+        true.into()
+    }
+    let mut pids: HashSet<u32> = HashSet::new();
+    // SAFETY: the callback runs only during the call.
+    let _ = unsafe { EnumWindows(Some(note), LPARAM(&raw mut pids as isize)) };
+    pids.into_iter().filter_map(exe_path).map(|p| normalize_path(&p)).collect()
 }
 
 /// PIDs of all processes in a toolhelp snapshot (empty on failure).

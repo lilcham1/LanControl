@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const TCP_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
 const TCP_CLOSING: Duration = Duration::from_secs(2);
+/// After [`FlowTable::switch`], replies to the address left behind are still
+/// the flow's until none came for this long.
+const LINGER: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -22,6 +25,13 @@ pub enum Route {
 #[derive(Debug)]
 struct Entry {
     route: Route,
+    /// The source port the redirect gives it, if not its own.
+    port: Option<u16>,
+    /// The addresses it has used.
+    been: Vec<IpAddr>,
+    /// After a switch, until the peer answers at the new address.
+    trial: Option<Trial>,
+    history: Option<Box<History>>,
     created: Instant,
     last_seen: Instant,
     fin_out: bool,
@@ -31,6 +41,65 @@ struct Entry {
 
 type InboundKey = (Proto, SocketAddr, SocketAddr);
 
+/// A switched flow whose peer has not answered at the new address yet.
+#[derive(Clone, Debug)]
+struct Trial {
+    /// The last route it was answered on, and its source port there.
+    from: Route,
+    from_port: Option<u16>,
+    began: Instant,
+    /// The first packet sent on the new route.
+    sent: Option<Instant>,
+    /// The last answer that still came to the old address.
+    old_answer: Option<Instant>,
+}
+
+/// An address that a switched flow left.
+#[derive(Clone, Copy, Debug)]
+struct Old {
+    flow: FiveTuple,
+    /// When a packet last came there.
+    seen: Instant,
+    left: Instant,
+}
+
+/// What was on its way at a switch still arrives. After that the old address
+/// is dead, as when a cable is pulled: a game that goes on hearing its server
+/// there does not notice that the server no longer hears it, and is dropped
+/// after some seconds instead of asking the server to go on.
+const CUT_AFTER: Duration = Duration::from_millis(250);
+
+/// Packets of a switched flow, in each second since.
+#[derive(Clone, Debug)]
+struct History {
+    began: Instant,
+    sent: [u16; HISTORY],
+    answered: [u16; HISTORY],
+    old: [u16; HISTORY],
+}
+
+const HISTORY: usize = 15;
+
+impl History {
+    fn new(began: Instant) -> Box<History> {
+        Box::new(History { began, sent: [0; HISTORY], answered: [0; HISTORY], old: [0; HISTORY] })
+    }
+
+    fn count(began: Instant, row: &mut [u16; HISTORY], now: Instant) {
+        if let Some(n) = row.get_mut(now.saturating_duration_since(began).as_secs() as usize) {
+            *n = n.saturating_add(1);
+        }
+    }
+
+    fn text(&self) -> String {
+        format!("sent {:?}, answered {:?}, old address {:?}", self.sent, self.answered, self.old)
+    }
+}
+
+/// A peer that this long after a switch still answers the old address only
+/// does not follow. Games give up after about 10 s.
+const TRIAL: Duration = Duration::from_secs(4);
+
 #[derive(Default)]
 pub struct FlowTable {
     flows: HashMap<FiveTuple, Entry>,
@@ -38,6 +107,15 @@ pub struct FlowTable {
     /// Who uses each local address (original, and rewritten for redirects).
     occupied: HashMap<(Proto, SocketAddr), Holders>,
     redirects: usize,
+    /// Reply tuples that switched flows had before, and when a packet last
+    /// came there: a peer goes on sending to the old address for a while.
+    lingering: HashMap<InboundKey, Old>,
+    /// What became of switches, for the log.
+    reports: Vec<String>,
+    /// A UDP flow was made Default because nobody decided it in time.
+    undecided: bool,
+    /// How long peers took to answer switched flows at the new address.
+    answered: Vec<Duration>,
     /// IPv6 addresses redirected flows use (either end), with counts.
     redirect_v6: HashMap<Ipv6Addr, usize>,
     /// When each flow may next be due to expire, earliest first (review M4:
@@ -81,8 +159,16 @@ impl Entry {
     }
 }
 
-fn rewritten_addr(key: &FiveTuple, ip: IpAddr) -> SocketAddr {
-    SocketAddr::new(ip, key.local.port())
+/// Where the peer sees a flow with this route.
+fn route_addr(key: &FiveTuple, route: &Route, port: Option<u16>) -> SocketAddr {
+    match route {
+        Route::Redirect { rewritten_local, .. } => rewritten_addr(key, *rewritten_local, port),
+        Route::Default => key.local,
+    }
+}
+
+fn rewritten_addr(key: &FiveTuple, ip: IpAddr, port: Option<u16>) -> SocketAddr {
+    SocketAddr::new(ip, port.unwrap_or(key.local.port()))
 }
 
 impl FlowTable {
@@ -91,10 +177,24 @@ impl FlowTable {
     }
 
     pub fn insert(&mut self, key: FiveTuple, route: Route, now: Instant) {
+        self.insert_as(key, route, None, Vec::new(), now);
+    }
+
+    fn insert_as(&mut self, key: FiveTuple, route: Route, port: Option<u16>, mut been: Vec<IpAddr>, now: Instant) {
         self.remove(&key);
+        let ip = match &route {
+            Route::Redirect { rewritten_local, .. } => *rewritten_local,
+            Route::Default => key.local.ip(),
+        };
+        if !been.contains(&ip) {
+            been.push(ip);
+        }
+        if route == Route::Default {
+            self.lingering.remove(&(key.proto, key.local, key.remote));
+        }
         self.occupied.entry((key.proto, key.local)).or_default().own += 1;
         if let Route::Redirect { rewritten_local, .. } = &route {
-            let rw = rewritten_addr(&key, *rewritten_local);
+            let rw = rewritten_addr(&key, *rewritten_local, port);
             let holders = &mut self.occupied.entry((key.proto, rw)).or_default().rewritten;
             match holders.iter_mut().find(|(from, _)| *from == key.local) {
                 Some((_, n)) => *n += 1,
@@ -108,6 +208,7 @@ impl FlowTable {
                 self.remove(&other);
             }
             self.inbound.insert((key.proto, rw, key.remote), key);
+            self.lingering.remove(&(key.proto, rw, key.remote));
             for ip in [key.local.ip(), *rewritten_local] {
                 if let IpAddr::V6(a) = ip {
                     *self.redirect_v6.entry(a).or_insert(0) += 1;
@@ -115,12 +216,169 @@ impl FlowTable {
             }
             self.redirects += 1;
         }
-        let e = Entry { route, created: now, last_seen: now, fin_out: false, fin_in: false, closing_since: None };
+        let e = Entry { route, port, been, trial: None, history: None, created: now, last_seen: now, fin_out: false, fin_in: false, closing_since: None };
         self.due.push(Reverse((e.expires_at(key.proto), key)));
         self.flows.insert(key, e);
         if self.due.len() > 2 * self.flows.len() + DUE_SLACK {
             self.rebuild_due();
         }
+    }
+
+    /// Gives a running flow another route. What its peer still sends to the
+    /// address it had keeps reaching the program. `port`: the source port of
+    /// a redirect, if not the flow's own.
+    pub fn switch(&mut self, key: FiveTuple, route: Route, port: Option<u16>, now: Instant) {
+        let mut been = Vec::new();
+        let mut trial = None;
+        if let Some(e) = self.flows.get_mut(&key) {
+            been = std::mem::take(&mut e.been);
+            // Not answered since the last switch: that route is no way back.
+            trial = e.trial.take().or_else(|| {
+                Some(Trial { from: e.route.clone(), from_port: e.port, began: now, sent: None, old_answer: None })
+            });
+            self.reports.extend(e.history.take().map(|h| h.text()));
+            let old = (key.proto, route_addr(&key, &e.route, e.port), key.remote);
+            self.lingering.insert(old, Old { flow: key, seen: now, left: now });
+        }
+        self.insert_as(key, route, port, been, now);
+        if let Some(e) = self.flows.get_mut(&key) {
+            e.trial = trial.map(|t| Trial { began: now, sent: None, old_answer: None, ..t });
+            e.history = Some(History::new(now));
+        }
+    }
+
+    /// Switched flows whose peer goes on answering the old address only.
+    pub fn failed_trials(&self, now: Instant) -> Vec<FiveTuple> {
+        let failed = |t: &Trial| {
+            t.sent.is_some_and(|sent| {
+                now.saturating_duration_since(sent) >= TRIAL && t.old_answer.is_some_and(|a| a >= sent + TRIAL / 2)
+            })
+        };
+        self.flows.iter().filter(|(_, e)| e.trial.as_ref().is_some_and(failed)).map(|(k, _)| *k).collect()
+    }
+
+    /// Puts such a flow back where its peer answers. Returns that route.
+    pub fn undo_switch(&mut self, key: FiveTuple, now: Instant) -> Option<Route> {
+        let t = self.flows.get_mut(&key)?.trial.take()?;
+        if t.from != Route::Default && !self.can_rewrite_to(&key, route_addr(&key, &t.from, t.from_port)) {
+            return None;
+        }
+        self.switch(key, t.from.clone(), t.from_port, now);
+        self.flows.get_mut(&key)?.trial = None;
+        Some(t.from)
+    }
+
+    /// What became of the last switches: packets in each second after, without
+    /// addresses. Each is given once, when there is no more to come.
+    pub fn take_reports(&mut self, now: Instant) -> Vec<String> {
+        let whole = Duration::from_secs(HISTORY as u64);
+        for e in self.flows.values_mut() {
+            if e.history.as_ref().is_some_and(|h| now.saturating_duration_since(h.began) >= whole) {
+                self.reports.extend(e.history.take().map(|h| h.text()));
+            }
+        }
+        std::mem::take(&mut self.reports)
+    }
+
+    /// Whether this UDP packet came to an address that its flow left and
+    /// must not reach the program any more. See [`CUT_AFTER`].
+    pub fn cut_off(&mut self, seen: &FiveTuple, now: Instant) -> bool {
+        let at = (seen.proto, seen.local, seen.remote);
+        if self.inbound.contains_key(&at) {
+            return false;
+        }
+        let Some(old) = self.lingering.get_mut(&at) else { return false };
+        if old.flow != *seen && self.flows.contains_key(seen) || now.saturating_duration_since(old.left) < CUT_AFTER {
+            return false;
+        }
+        old.seen = now;
+        let flow = old.flow;
+        self.old_answer(&flow, seen.local, now);
+        true
+    }
+
+    fn old_answer(&mut self, flow: &FiveTuple, at: SocketAddr, now: Instant) {
+        let Some(e) = self.flows.get_mut(flow) else { return };
+        if let Some(h) = &mut e.history {
+            History::count(h.began, &mut h.old, now);
+        }
+        if let Some(t) = &mut e.trial
+            && route_addr(flow, &t.from, t.from_port) == at
+        {
+            t.old_answer = Some(now);
+        }
+    }
+
+    /// The ports of sockets whose flows left the default link: what still
+    /// comes to them there must be captured.
+    pub fn left_ports(&self) -> Vec<u16> {
+        let mut ports: Vec<u16> =
+            self.lingering.iter().filter(|((_, at, _), old)| *at == old.flow.local).map(|((_, at, _), _)| at.port()).collect();
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+
+    /// How long peers took to answer at the new address, since the last call.
+    pub fn take_answered(&mut self) -> Vec<Duration> {
+        std::mem::take(&mut self.answered)
+    }
+
+    /// The source port that flows of the socket `local` were given at `ip`,
+    /// if `flow` can have it too: not one its peer knows already.
+    pub fn sibling_port(&self, flow: &FiveTuple, ip: IpAddr) -> Option<u16> {
+        self.flows
+            .iter()
+            .filter(|(k, e)| {
+                k.proto == flow.proto
+                    && k.local == flow.local
+                    && matches!(&e.route, Route::Redirect { rewritten_local, .. } if *rewritten_local == ip)
+            })
+            .filter_map(|(_, e)| e.port)
+            .find(|p| {
+                let at = SocketAddr::new(ip, *p);
+                self.can_rewrite_to(flow, at) && !self.lingering.contains_key(&(flow.proto, at, flow.remote))
+            })
+    }
+
+    /// The sockets' ports of the UDP flows that stay at their own address,
+    /// but with another source port: they need the router even when there is
+    /// no other connection.
+    pub fn held_ports(&self) -> Vec<u16> {
+        let own = |(k, e): (&FiveTuple, &Entry)| {
+            let at_home = matches!(&e.route, Route::Redirect { rewritten_local, .. } if *rewritten_local == k.local.ip());
+            (k.proto == Proto::Udp && at_home && e.port.is_some()).then_some(k.local.port())
+        };
+        let mut ports: Vec<u16> = self.flows.iter().filter_map(own).collect();
+        ports.sort_unstable();
+        ports.dedup();
+        ports
+    }
+
+    /// Whether the flow has ever used the local address `ip`.
+    pub fn was_at(&self, key: &FiveTuple, ip: IpAddr) -> bool {
+        self.flows.get(key).is_some_and(|e| e.been.contains(&ip))
+    }
+
+    /// The source port a redirected flow gets, if not its own.
+    pub fn port(&self, key: &FiveTuple) -> Option<u16> {
+        self.flows.get(key)?.port
+    }
+
+    /// Whether replies to `at` may still come for some flow that left it.
+    pub fn is_lingering(&self, at: SocketAddr) -> bool {
+        self.lingering.keys().any(|(_, old, _)| *old == at)
+    }
+
+    /// Makes a flow Default that nobody decided in time.
+    pub fn insert_undecided(&mut self, key: FiveTuple, now: Instant) {
+        self.insert(key, Route::Default, now);
+        self.undecided |= key.proto == Proto::Udp;
+    }
+
+    /// Whether there were undecided UDP flows since the last call.
+    pub fn take_undecided(&mut self) -> bool {
+        std::mem::take(&mut self.undecided)
     }
 
     fn rebuild_due(&mut self) {
@@ -130,6 +388,12 @@ impl FlowTable {
     pub fn lookup_outbound(&mut self, key: &FiveTuple, now: Instant) -> Option<&Route> {
         let e = self.flows.get_mut(key)?;
         e.last_seen = now;
+        if let Some(t) = &mut e.trial {
+            t.sent.get_or_insert(now);
+        }
+        if let Some(h) = &mut e.history {
+            History::count(h.began, &mut h.sent, now);
+        }
         Some(&e.route)
     }
 
@@ -139,11 +403,41 @@ impl FlowTable {
         self.flows.get(key).map(|e| &e.route)
     }
 
+    /// All UDP flows and their routes.
+    pub fn udp_flows(&self) -> Vec<(FiveTuple, Route)> {
+        self.flows.iter().filter(|(k, _)| k.proto == Proto::Udp).map(|(k, e)| (*k, e.route.clone())).collect()
+    }
+
     /// `seen.local` is the rewritten address; returns the original key.
     pub fn lookup_inbound(&mut self, seen: &FiveTuple, now: Instant) -> Option<FiveTuple> {
-        let orig = *self.inbound.get(&(seen.proto, seen.local, seen.remote))?;
+        let at = (seen.proto, seen.local, seen.remote);
+        let mut new = false;
+        let orig = match self.inbound.get(&at) {
+            Some(orig) => {
+                new = true;
+                *orig
+            }
+            // A socket of its own at that address comes first.
+            None => {
+                let old = self.lingering.get_mut(&at)?;
+                if old.flow != *seen && self.flows.contains_key(seen) {
+                    return None;
+                }
+                old.seen = now;
+                old.flow
+            }
+        };
         if let Some(e) = self.flows.get_mut(&orig) {
             e.last_seen = now;
+            if new {
+                self.answered.extend(e.trial.take().map(|t| now.saturating_duration_since(t.began)));
+                if let Some(h) = &mut e.history {
+                    History::count(h.began, &mut h.answered, now);
+                }
+            }
+        }
+        if !new {
+            self.old_answer(&orig, seen.local, now);
         }
         Some(orig)
     }
@@ -218,6 +512,7 @@ impl FlowTable {
     /// Removes flows idle too long (UDP 60 s, TCP 2 h) and TCP flows closed
     /// 2 s ago. Looks only at flows that may be due.
     pub fn expire(&mut self, now: Instant) -> usize {
+        self.lingering.retain(|_, old| now.saturating_duration_since(old.seen) < LINGER);
         let mut n = 0;
         while let Some(Reverse((at, k))) = self.due.peek().copied() {
             if at > now {
@@ -255,6 +550,7 @@ impl FlowTable {
     /// Removes redirects whose rewritten local is `addr`, and any flow whose
     /// original local IP is `addr`.
     pub fn retire_address(&mut self, addr: IpAddr) -> usize {
+        self.lingering.retain(|(_, at, _), old| at.ip() != addr && old.flow.local.ip() != addr);
         let dead: Vec<FiveTuple> = self
             .flows
             .iter()
@@ -316,8 +612,14 @@ impl FlowTable {
         self.redirect_v6.keys().copied().collect()
     }
 
+    /// Those of TCP can stay open for hours without a packet.
+    pub fn has_udp_redirects(&self) -> bool {
+        self.flows.iter().any(|(k, e)| k.proto == Proto::Udp && e.route != Route::Default)
+    }
+
+    /// Also while replies may still come for a redirect that is gone.
     pub fn has_redirects(&self) -> bool {
-        self.redirects > 0
+        self.redirects > 0 || !self.lingering.is_empty()
     }
 
     /// Undoes one holder of `addr`: an original one, or the one rewritten
@@ -344,7 +646,7 @@ impl FlowTable {
         let Some(e) = self.flows.remove(key) else { return };
         self.release_addr(key.proto, key.local, None);
         if let Route::Redirect { rewritten_local, .. } = e.route {
-            let rw = rewritten_addr(key, rewritten_local);
+            let rw = rewritten_addr(key, rewritten_local, e.port);
             self.release_addr(key.proto, rw, Some(key.local));
             if self.inbound.get(&(key.proto, rw, key.remote)) == Some(key) {
                 self.inbound.remove(&(key.proto, rw, key.remote));
@@ -367,6 +669,49 @@ impl FlowTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replies_to_the_old_address_reach_a_switched_flow_while_they_come() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let key = ft(Proto::Udp, "192.168.1.20:27015", "155.133.1.1:27020");
+        let old = ft(Proto::Udp, "172.20.10.2:27015", "155.133.1.1:27020");
+        let mut t = FlowTable::new();
+        t.insert(key, redirect(tether(), "172.20.10.2"), t0);
+        t.switch(key, Route::Default, None, t0);
+        assert_eq!(t.route(&key), Some(&Route::Default));
+        for n in 0..5 {
+            t.expire(t0 + s(10 * n));
+            assert_eq!(t.lookup_inbound(&old, t0 + s(10 * n)), Some(key), "after {} s", 10 * n);
+        }
+        assert!(t.has_redirects(), "keeps the router");
+        t.expire(t0 + s(40) + LINGER);
+        assert_eq!(t.lookup_inbound(&old, t0 + s(56)), None);
+        assert!(!t.has_redirects());
+
+        // To a third connection, and back: one entry each.
+        t.insert(key, redirect(tether(), "172.20.10.2"), t0);
+        t.switch(key, redirect(eth(), "10.0.0.7"), None, t0);
+        let other = FiveTuple { local: sa("10.0.0.7:27015"), ..old };
+        assert_eq!((t.lookup_inbound(&old, t0), t.lookup_inbound(&other, t0)), (Some(key), Some(key)));
+        t.switch(key, redirect(tether(), "172.20.10.2"), None, t0);
+        assert_eq!((t.lookup_inbound(&old, t0), t.lookup_inbound(&other, t0)), (Some(key), Some(key)));
+        // A socket at that address gets its own.
+        t.insert(other, Route::Default, t0);
+        assert_eq!(t.lookup_inbound(&other, t0), None);
+        t.retire_address("10.0.0.7".parse().unwrap());
+        assert_eq!(t.lookup_inbound(&other, t0), None);
+        assert_eq!(t.lookup_inbound(&old, t0), Some(key));
+    }
+
+    #[test]
+    fn undecided_udp_flows_are_told_of_once() {
+        let mut t = FlowTable::new();
+        t.insert_undecided(ft(Proto::Tcp, "192.168.1.20:5000", "1.1.1.1:443"), Instant::now());
+        assert!(!t.take_undecided());
+        t.insert_undecided(ft(Proto::Udp, "192.168.1.20:5000", "1.1.1.1:443"), Instant::now());
+        assert!(t.take_undecided() && !t.take_undecided());
+    }
 
     fn sa(s: &str) -> SocketAddr {
         s.parse().unwrap()

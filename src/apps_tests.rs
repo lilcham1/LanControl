@@ -250,6 +250,28 @@ fn what_is_installed_here_keeps_the_rules() {
     }
 }
 
+#[test]
+fn the_important_ones_are_games_and_what_has_a_window() {
+    let app = |name: &str, program: &str, folder: Option<&str>, kind| App { name: name.into(), program: program.into(), folder: folder.map(Into::into), kind, running: false, strict_anticheat: false };
+    let installed = [
+        app("Dota 2", r"D:\g\dota\dota2.exe", Some(r"D:\g\dota"), Kind::Game),
+        app("Other game", r"D:\g\other\o.exe", Some(r"D:\g\other"), Kind::Game),
+        app("Discord", r"C:\d\app\discord.exe", Some(r"C:\d"), Kind::App),
+        app("Git", r"C:\git\git.exe", Some(r"C:\git"), Kind::App),
+        app("Steam", r"C:\Steam\steam.exe", None, Kind::App),
+    ];
+    let windows_dir = windows_dir().unwrap();
+    let notepad = windows_dir.join("notepad.exe").display().to_string();
+    let own = std::env::current_exe().unwrap().display().to_string();
+    let (helper, indie) = (r"C:\Steam\bin\helper.exe", r"C:\Steam\steamapps\common\indie\indie.exe");
+    let paths = [r"D:\g\dota\dota2.exe", r"C:\d\app\discord.exe", r"C:\git\git.exe", r"C:\Steam\steam.exe", helper, indie, r"C:\x\a.exe", r"C:\x\service.exe", &notepad, &own];
+    let running = paths.map(|p| RunningProgram { path: p.into(), name: Path::new(p).file_name().unwrap().to_string_lossy().into() });
+    let windows = [r"C:\d\app\discord.exe", helper, indie, r"C:\x\a.exe", &notepad, &own].map(|p| normalize_path(Path::new(p)));
+    let found = important(&installed, running.into(), &windows.into());
+    let names: Vec<_> = found.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["Dota 2", "Discord", "Steam", "a.exe", "indie.exe"]);
+}
+
 /// `cargo test --lib -- --ignored --nocapture show_what` to look at it.
 #[test]
 #[ignore = "only prints"]
@@ -263,4 +285,11 @@ fn show_what_is_installed_here() {
         println!("{:?} {}{marks} | {} | {:?}", a.kind, a.name, a.program.display(), a.folder);
     }
     println!("{} found in {time:?}", apps.len());
+    let start = std::time::Instant::now();
+    let (running, windows) = (crate::procs::running_programs(), crate::procs::programs_with_windows());
+    println!("-- important, scanned in {:?}; windows: {windows:?}", start.elapsed());
+    for a in important(&apps, running, &windows) {
+        let window = if windows.iter().any(|w| a.has(w)) { "window" } else { "" };
+        println!("* {:?} {} | {window} | {}", a.kind, a.name, a.program.display());
+    }
 }

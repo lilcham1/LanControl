@@ -5,7 +5,7 @@ use crate::flow::{FlowTable, Route};
 use crate::links::LinkId;
 use crate::net::{FiveTuple, Proto};
 use crate::packet::{
-    clamp_mss, inbound_tuple, is_tcp_syn, outbound_tuple, rewrite_destination, rewrite_source, tcp_flags,
+    clamp_mss, inbound_tuple, is_tcp_syn, outbound_tuple, rewrite_destination, rewrite_port, rewrite_source, tcp_flags,
 };
 
 /// Largest TCP segment a moved connection is set up for: small enough for
@@ -33,6 +33,9 @@ pub enum Action {
     /// the default source and get the redirected connection reset. TCP
     /// retransmits it.
     Drop,
+    /// Do not reinject: it came to an address that its flow left (see
+    /// [`FlowTable::cut_off`]).
+    Cut,
 }
 
 /// Outbound decision that tells a known flow from an unknown one, so the
@@ -70,14 +73,16 @@ pub fn classify_outbound(
         }
         Some(Route::Default) => Action::Pass,
         Some(Route::Redirect { link, rewritten_local }) => {
-            if rewrite_source(pkt, *rewritten_local).is_err() {
+            let (link, ip) = (link.clone(), *rewritten_local);
+            let port = table.port(&key);
+            if rewrite_source(pkt, ip).is_err() || port.is_some_and(|p| rewrite_port(pkt, p, true).is_err()) {
                 // Never out the default link unchanged (see `Action::Drop`).
                 return Outbound::Known(Action::Drop);
             }
             if flags.is_some_and(|f| f.syn) {
                 clamp_moved(pkt, key.local.is_ipv6());
             }
-            Action::Send { if_index: if_for(link) }
+            Action::Send { if_index: if_for(&link) }
         }
     };
     if let Some(flags) = flags {
@@ -107,11 +112,15 @@ pub fn on_outbound(
 /// find no socket and the stack would answer with a reset.
 pub fn on_inbound(table: &mut FlowTable, pkt: &mut [u8], now: Instant) -> Action {
     let Some(seen) = inbound_tuple(pkt) else { return Action::Pass };
+    if table.cut_off(&seen, now) {
+        return Action::Cut;
+    }
     let Some(orig) = table.lookup_inbound(&seen, now) else {
         table.touch_own(&seen, now);
         return Action::Pass;
     };
-    if rewrite_destination(pkt, orig.local.ip()).is_err() {
+    let port = (seen.local.port() != orig.local.port()).then_some(orig.local.port());
+    if rewrite_destination(pkt, orig.local.ip()).is_err() || port.is_some_and(|p| rewrite_port(pkt, p, false).is_err()) {
         return Action::Drop;
     }
     if let Some(flags) = tcp_flags(pkt) {
@@ -237,7 +246,7 @@ impl<A> Pending<A> {
                 return Admit::Held;
             }
             if table.lookup_outbound(&key, now).is_none() {
-                table.insert(key, Route::Default, now);
+                table.insert_undecided(key, now);
                 self.timed_out += 1;
             }
             return Admit::HeldFull;
@@ -249,7 +258,7 @@ impl<A> Pending<A> {
         let action = match classify_outbound(table, &mut data, now, if_for) {
             Outbound::Known(a) => a,
             Outbound::Unknown { .. } => {
-                table.insert(key, Route::Default, now);
+                table.insert_undecided(key, now);
                 Action::Pass
             }
         };
@@ -282,7 +291,7 @@ impl<A> Pending<A> {
             let action = match classify_outbound(table, &mut h.data, now, if_for) {
                 Outbound::Known(a) => a,
                 Outbound::Unknown { .. } if flush || now.saturating_duration_since(h.since) >= HOLD_MAX => {
-                    table.insert(h.key, Route::Default, now);
+                    table.insert_undecided(h.key, now);
                     self.timed_out += 1;
                     Action::Pass
                 }
@@ -378,6 +387,28 @@ mod tests {
         assert_eq!(outbound_tuple(&p).unwrap().local.ip(), ip(TETHER));
         assert_eq!(outbound_tuple(&p).unwrap().local.port(), 50000);
         assert!(checksums_valid(&p));
+    }
+
+    /// Back on the default link with another port, so that the peer takes it
+    /// for somebody new.
+    #[test]
+    fn a_flow_with_a_port_of_ours_is_changed_both_ways() {
+        let t0 = Instant::now();
+        let k = key(Proto::Udp, "192.168.1.20:27015", "155.133.1.1:27020");
+        let mut t = FlowTable::new();
+        t.insert(k, redirect(), t0);
+        t.switch(k, Route::Redirect { link: tether(), rewritten_local: ip(HOME) }, Some(47001), t0);
+        let mut p = build_v4_udp(HOME, "155.133.1.1", 27015, 27020, b"x");
+        assert_eq!(on_outbound(&mut t, &mut p, t0, &if_for), Action::Send { if_index: Some(TETHER_IF) });
+        assert_eq!(outbound_tuple(&p).unwrap().local, "192.168.1.20:47001".parse().unwrap());
+        assert!(checksums_valid(&p));
+        // The answer, and one still sent to the phone.
+        for (to, port) in [(HOME, 47001), (TETHER, 27015)] {
+            let mut p = build_v4_udp("155.133.1.1", to, 27020, port, b"y");
+            assert_eq!(on_inbound(&mut t, &mut p, t0), Action::Send { if_index: None });
+            assert_eq!(inbound_tuple(&p), Some(k));
+            assert!(checksums_valid(&p));
+        }
     }
 
     #[test]

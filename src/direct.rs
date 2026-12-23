@@ -416,7 +416,7 @@ pub fn driver_loaded() -> bool {
     unsafe { QueryDosDeviceW(windows::core::w!("WinDivert"), Some(&mut target)) != 0 }
 }
 
-pub use sys::Windows;
+pub use sys::{Windows, udp_sockets};
 
 /// All raw Windows calls live here.
 mod sys {
@@ -500,6 +500,47 @@ mod sys {
             }
         }
         Vec::new()
+    }
+
+    /// The same for UDP.
+    fn udp_table(family: u32) -> Vec<u32> {
+        let mut size = 0u32;
+        for _ in 0..5 {
+            let mut buf = vec![0u32; size as usize / 4 + 1024];
+            size = (buf.len() * 4) as u32;
+            // SAFETY: the buffer has the size that goes with it.
+            let rc = unsafe {
+                GetExtendedUdpTable(Some(buf.as_mut_ptr().cast()), &mut size, false, family, UDP_TABLE_OWNER_PID, 0)
+            };
+            if rc == NO_ERROR.0 {
+                return buf;
+            }
+            if rc != ERROR_INSUFFICIENT_BUFFER.0 {
+                break;
+            }
+        }
+        Vec::new()
+    }
+
+    /// The open UDP sockets: their local address, which can be unspecified,
+    /// and process.
+    pub fn udp_sockets() -> Vec<(SocketAddr, u32)> {
+        let (v4, v6) = (udp_table(AF_INET.0.into()), udp_table(AF_INET6.0.into()));
+        table_rows::<3>(&v4).map(udp_v4).chain(table_rows::<7>(&v6).map(udp_v6)).collect()
+    }
+
+    /// From a `MIB_UDPROW_OWNER_PID`.
+    pub(super) fn udp_v4(r: &[u32; 3]) -> (SocketAddr, u32) {
+        (SocketAddr::new(Ipv4Addr::from(r[0].to_ne_bytes()).into(), port(r[1])), r[2])
+    }
+
+    /// From a `MIB_UDP6ROW_OWNER_PID`.
+    pub(super) fn udp_v6(r: &[u32; 7]) -> (SocketAddr, u32) {
+        let mut bytes = [0u8; 16];
+        for (to, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&r[..4]) {
+            *to = word.to_ne_bytes();
+        }
+        (SocketAddr::new(IpAddr::from(bytes), port(r[5])), r[6])
     }
 
     /// `N` words for each row, after the word with their number.

@@ -2,7 +2,7 @@
 //! or talks to the engine: what the user does comes back as [`UiAction`]s.
 
 use crate::apps::App;
-use crate::config::{Config, Rule};
+use crate::config::{Config, Rule, Target};
 use crate::links::{Link, LinkId, Throughput};
 use crate::ui::address::Addresses;
 use crate::ui::anticheat::mode_card;
@@ -21,7 +21,7 @@ use crate::usage::AppUse;
 use crate::ui::panel::{EditorPanel, PanelAction, editor_panel};
 use crate::ui::rules::rules;
 use crate::ui::theme::{self, Palette};
-use crate::ui::widgets::{icon_button, IconButton, key_pressed, note_focus, primary_button};
+use crate::ui::widgets::{icon_button, IconButton, key_pressed, note_focus};
 use eframe::egui::{
     self, Align, CentralPanel, Color32, Frame, Key, Layout, Margin, Modifiers, Panel, RawInput, RichText,
     Role, ScrollArea, Sense, Ui, Vec2, WidgetInfo, pos2, vec2,
@@ -52,6 +52,9 @@ pub struct ViewState<'a> {
 /// What the window itself remembers between frames. None of it is saved.
 #[derive(Debug, Default)]
 pub struct WindowState {
+    /// The apps to offer that run now, those with a rule too. `None` until
+    /// they have been looked for.
+    pub running: Option<Vec<App>>,
     /// The open panel that adds or edits a rule. Nothing else in the window
     /// can be used meanwhile.
     pub editor: Option<EditorPanel>,
@@ -77,8 +80,7 @@ pub struct WindowState {
 /// A button of the main window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FocusOn {
-    AddRule,
-    /// The buttons of the rule with this index, or [`AddRule`](Self::AddRule)
+    /// The buttons of the rule with this index, or [`Settings`](Self::Settings)
     /// if there is no such rule.
     Edit(usize),
     Bin(usize),
@@ -107,6 +109,7 @@ impl WindowState {
             phone: self.phone.is_some(),
             phone_apps: self.phone_apps,
             rules: config.rules.len(),
+            running: self.running.iter().flatten().map(|a| a.program.clone()).collect(),
             notices: notices.items().iter().map(|n| n.id()).collect(),
         }
     }
@@ -134,6 +137,26 @@ impl WindowState {
         self.editor = Some(EditorPanel::new_rule(apps));
     }
 
+    /// Opens the panel to pick connections for the running app number `index`.
+    pub fn add_rule_for(&mut self, index: usize) {
+        self.confirm_delete.close();
+        if let Some(app) = self.running.iter().flatten().nth(index) {
+            let mut panel = EditorPanel::new_rule(vec![app.clone()]);
+            panel.editor.choose_app(app);
+            self.editor = Some(panel);
+        }
+    }
+
+    /// Makes a rule in `config` for the running app number `index`, to use
+    /// only `link`.
+    pub fn use_link(&self, index: usize, link: &Link, config: &mut Config) {
+        let Some(app) = self.running.iter().flatten().nth(index) else { return };
+        if app.strict_anticheat && !config.anticheat_mode {
+            return;
+        }
+        crate::ui::model::upsert_rule(config, app.rule(Target::Link(link.id.clone())));
+    }
+
     /// Opens the panel for rule number `index`, if there is one.
     pub fn edit_rule(&mut self, index: usize, rules: &[Rule]) {
         self.confirm_delete.close();
@@ -151,7 +174,7 @@ impl WindowState {
     /// Closes the panel; the focus goes back to the button that opened it.
     fn close_editor(&mut self) {
         if let Some(panel) = self.editor.take() {
-            self.focus = Some(panel.editor.editing.map_or(FocusOn::AddRule, FocusOn::Edit));
+            self.focus = Some(panel.editor.editing.map_or(FocusOn::Settings, FocusOn::Edit));
         }
     }
 }
@@ -169,11 +192,22 @@ pub enum UiAction {
     DeleteRule(usize),
     /// Pause the rule, or (`false`) let it work again.
     PauseRule(usize, bool),
+    /// Let the rule use the link with this index (the second one) from now
+    /// on, also for what runs.
+    SwitchRule(usize, usize),
+    /// Make a rule for the app with this index in [`WindowState::running`],
+    /// to use the link with the second one: call [`WindowState::use_link`].
+    UseLink(usize, usize),
+    /// Pick several connections for that app: call
+    /// [`WindowState::add_rule_for`].
+    AddRuleFor(usize),
     DismissNotice(NoticeId),
     SetAutostart(bool),
     SetAntiCheat(bool),
-    /// Use the link with this index for everything in Anti-cheat mode.
+    /// Make the link with this index the default connection.
     SetMainLink(usize),
+    /// Let Windows choose the default connection.
+    ClearMainLink,
     /// `used` in bytes, if the user corrected it.
     SetPhoneData { limit_gb: Option<u32>, start_day: u8, used: Option<u64> },
     OpenLogFolder,
@@ -202,7 +236,7 @@ pub fn main_window(ui: &mut Ui, s: &ViewState, icons: &mut IconCache, w: &mut Wi
     if let Some(FocusOn::Edit(i) | FocusOn::Bin(i)) = w.focus
         && i >= s.config.rules.len()
     {
-        w.focus = Some(FocusOn::AddRule);
+        w.focus = Some(FocusOn::Settings);
     }
     // With the panel open its keys are its own.
     if w.editor.is_none() && !ui.ctx().text_edit_focused() && key_pressed(ui, Modifiers::CTRL, Key::N) {
@@ -223,15 +257,10 @@ pub fn main_window(ui: &mut Ui, s: &ViewState, icons: &mut IconCache, w: &mut Wi
                 out.extend(dismissed.map(UiAction::DismissNotice));
                 mode_card(ui, s, w, &p, &mut out);
                 section(ui, "CONNECTIONS", &p, |ui| address_button(ui, &mut w.addresses, &p));
-                connections(ui, s, w.addresses, &p);
+                connections(ui, s, w.addresses, &p, &mut out);
                 phone_data(ui, s, icons, w, &p, &mut out);
                 ui.add_space(SECTION_GAP - ui.spacing().item_spacing.y);
-                section(ui, "RULES", &p, |ui| {
-                    // The empty state has its own, bigger button.
-                    if !s.config.rules.is_empty() {
-                        add_rule_button(ui, &mut w.focus, &p, &mut out);
-                    }
-                });
+                section(ui, "APPS", &p, |_| {});
                 rules(ui, s, icons, w, &p, &mut out);
             });
         });
@@ -247,16 +276,6 @@ pub fn main_window(ui: &mut Ui, s: &ViewState, icons: &mut IconCache, w: &mut Wi
     frame::window_frame(ui.ctx(), HEADER, &p);
     note_focus(ui.ctx());
     out
-}
-
-pub(super) fn add_rule_button(ui: &mut Ui, focus: &mut Option<FocusOn>, p: &Palette, out: &mut Vec<UiAction>) {
-    let button = primary_button(ui, "+  Add rule", p);
-    if focus.take_if(|f| *f == FocusOn::AddRule).is_some() {
-        button.request_focus();
-    }
-    if button.on_hover_text("Ctrl+N").clicked() {
-        out.push(UiAction::AddRule);
-    }
 }
 
 fn header(ui: &mut Ui, s: &ViewState, w: &mut WindowState, p: &Palette, out: &mut Vec<UiAction>) {
@@ -363,7 +382,6 @@ fn address_button(ui: &mut Ui, addresses: &mut Addresses, p: &Palette) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Target;
     use crate::ui::address::MASK;
     use crate::ui::harness::{Harness, link, rule, two_rules};
     use crate::ui::model::Severity;
@@ -372,9 +390,8 @@ mod tests {
     #[test]
     fn controls_report_their_actions() {
         let mut h = Harness::new(WINDOW_SIZE, vec![link(1, "Wi-Fi", true)], two_rules());
+        h.invoke("Settings");
         assert_eq!(h.click("+  Add rule", 0), [UiAction::AddRule]);
-        let mut empty = Harness::new(WINDOW_SIZE, Vec::new(), Vec::new());
-        assert_eq!(empty.click("+  Add rule", 0), [UiAction::AddRule]);
     }
 
     #[test]
