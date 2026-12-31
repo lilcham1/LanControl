@@ -65,6 +65,9 @@ pub fn classify_outbound(
     }
     let action = match table.lookup_outbound(&key, now) {
         None => {
+            if key.proto == Proto::Udp && table.wake(&key, now) {
+                return classify_outbound(table, pkt, now, if_for);
+            }
             let hold = match key.proto {
                 Proto::Udp => true,
                 Proto::Tcp => is_tcp_syn(pkt),

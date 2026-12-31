@@ -153,7 +153,9 @@ program opens new ones on the right one. Browsers, Steam and most apps do that b
 themselves, so you notice at most a short pause. Game traffic and calls (UDP) are
 sent the other way without closing anything. The same happens when a rule's
 connection comes back, for example when you plug in your phone during a match.
-If the phone goes during a match, the match moves to the default connection.
+If the phone goes during a match, the match moves to the default connection. A cable
+that you plug in or pull while a rule has moved the match does not end it either.
+Programs without a rule keep the connections they have open.
 IPv6 connections of the TCP kind keep their connection until they end, because
 Windows does not let LanControl close them.
 

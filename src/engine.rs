@@ -454,6 +454,10 @@ impl EngineCore {
             !w.links.is_empty()
         });
         self.cfg = cfg;
+        let forgot = lock_flows(&self.shared, self.flows_wait).map(|mut f| f.forget_asleep());
+        if forgot.is_none() {
+            self.lock_busy("a change of the rules");
+        }
         self.note_steam();
     }
 
@@ -684,6 +688,8 @@ impl EngineCore {
             self.lock_busy("switching a running program");
             return moved;
         };
+        // The port is chosen below, so none is taken yet.
+        let any_port = FlowTable::new();
         // Flows of one socket get the same port, as they had before.
         let mut ports: HashMap<(SocketAddr, IpAddr), u16> = HashMap::new();
         for (tuple, pid, exe, wanted) in todo {
@@ -691,7 +697,7 @@ impl EngineCore {
                 continue;
             }
             let ev = SocketEvent { pid, tuple, at: now, accepted: false };
-            let (route, _) = decide(&ev, Some(&exe), &self.cfg, &mut self.picker, &self.links, &self.tp, &flows);
+            let (route, _) = decide(&ev, Some(&exe), &self.cfg, &mut self.picker, &self.links, &self.tp, &any_port);
             let fits = match &route {
                 Route::Redirect { rewritten_local, .. } => self.replies.contains(rewritten_local),
                 Route::Default => wanted.contains(&default.id),
@@ -701,16 +707,14 @@ impl EngineCore {
                     Route::Redirect { rewritten_local, .. } => *rewritten_local,
                     Route::Default => tuple.local.ip(),
                 };
-                // Back at an address it left: with its old port the peer can
-                // take it for the session that ended there, and ignore it. On
-                // the default link always, as only then its answers are seen.
-                let mut port = None;
-                if route == Route::Default || flows.was_at(&tuple, ip) {
-                    let known = ports.get(&(tuple.local, ip)).copied();
-                    port = known.filter(|p| flows.can_rewrite_to(&tuple, SocketAddr::new(ip, *p)));
-                    port = port.or_else(|| flows.sibling_port(&tuple, ip));
-                    port = port.or_else(|| fresh_port(&mut self.next_port, &flows, &tuple, ip, sockets));
-                }
+                // If it was at that address before, the peer can take it for
+                // the session that ended there, and ignore it, unless it comes
+                // from another port. Nobody knows where it was: Windows may
+                // have moved it, or LanControl was started since.
+                let known = ports.get(&(tuple.local, ip)).copied();
+                let mut port = known.filter(|p| flows.can_rewrite_to(&tuple, SocketAddr::new(ip, *p)));
+                port = port.or_else(|| flows.sibling_port(&tuple, ip));
+                port = port.or_else(|| fresh_port(&mut self.next_port, &flows, &tuple, ip, sockets));
                 let route = match port {
                     Some(port) => {
                         ports.insert((tuple.local, ip), port);
@@ -719,6 +723,7 @@ impl EngineCore {
                             r => r,
                         }
                     }
+                    None if route != Route::Default && !flows.can_rewrite_to(&tuple, SocketAddr::new(ip, tuple.local.port())) => continue,
                     None => route,
                 };
                 flows.switch(tuple, route, port, now);
@@ -804,6 +809,60 @@ impl EngineCore {
         log_info!("{} running UDP flow(s) moved to the default connection: theirs is gone", lost.len());
     }
 
+    /// The UDP flows of programs whose packets Windows sends from
+    /// another address, `.1`, now that the default link changed.
+    fn uprooted(flows: &FlowTable, old: &[Link], links: &[Link]) -> Vec<(FiveTuple, IpAddr, Route)> {
+        let was = old.iter().find(|l| l.is_default);
+        let home = links.iter().find(|l| l.is_default && l.usable());
+        let (Some(was), Some(home)) = (was, home) else { return Vec::new() };
+        let moved = |(t, route): (FiveTuple, Route)| {
+            let ip = t.local.ip();
+            let gone = was.has_addr(ip) && !home.has_addr(ip);
+            home.addr_for(ip).filter(|_| gone && !divert::bypasses_router(t.remote.ip(), links)).map(|to| (t, to, route))
+        };
+        flows.udp_flows().into_iter().filter_map(moved).collect()
+    }
+
+    /// They go on over the connection they were on, or the default one if
+    /// that is gone. From a new port: their peers may have seen the packets
+    /// that Windows has sent since, and follow only to an address they do not
+    /// know.
+    fn replant(
+        &mut self,
+        flows: &mut FlowTable,
+        uprooted: Vec<(FiveTuple, IpAddr, Route)>,
+        links: &[Link],
+        now: Instant,
+    ) {
+        let Some(home) = links.iter().find(|l| l.is_default && l.usable()) else { return };
+        if uprooted.is_empty() {
+            return;
+        }
+        let sockets = direct::udp_sockets();
+        for (old, ip, route) in &uprooted {
+            flows.forget(old);
+            // Not moved: Windows does what it does without LanControl.
+            if *route == Route::Default {
+                continue;
+            }
+            let key = FiveTuple { local: SocketAddr::new(*ip, old.local.port()), ..*old };
+            let (link, at) = match route {
+                Route::Redirect { link, rewritten_local: at } if links.iter().any(|l| l.id == *link && l.usable() && l.has_addr(*at)) => (link, at),
+                _ => (&home.id, ip),
+            };
+            let port = flows.sibling_port(&key, *at).or_else(|| fresh_port(&mut self.next_port, flows, &key, *at, &sockets));
+            if port.is_none() {
+                continue;
+            }
+            flows.switch(key, Route::Redirect { link: link.clone(), rewritten_local: *at }, port, now);
+            if let Some(s) = self.switched.remove(old) {
+                self.switched.insert(key, s);
+            }
+        }
+        let kept = uprooted.iter().filter(|(_, _, route)| *route != Route::Default).count();
+        log_info!("the default connection changed: {kept} moved UDP flow(s) kept");
+    }
+
     /// How much each program used of phone data, of what was `seen`. `exe`
     /// gives the program of a process. Programs that are gone already, and
     /// Windows itself, are left out.
@@ -863,24 +922,26 @@ impl EngineCore {
         for c in conns.iter().filter(|c| c.open && !is_system_pid(c.pid) && !self.bypasses(c.remote.ip())) {
             let Some(here) = self.links.iter().find(|l| l.has_addr(c.local.ip())) else { continue };
             let tuple = FiveTuple { proto: Proto::Tcp, local: c.local, remote: c.remote };
-            let link = match flows.route(&tuple) {
-                Some(Route::Redirect { link, .. }) => link.clone(),
-                _ => here.id.clone(),
+            let moved = match flows.route(&tuple) {
+                Some(Route::Redirect { link, .. }) => Some(link.clone()),
+                _ => None,
             };
-            on.push((*c, link));
+            on.push((*c, moved.is_some(), moved.unwrap_or_else(|| here.id.clone())));
         }
         drop(flows);
         let usable = |id: &LinkId| self.links.iter().any(|l| &l.id == id && l.usable());
         let default = self.links.iter().find(|l| l.is_default).map(|l| l.id.clone());
         let mut out = Vec::new();
-        for (c, link) in on {
+        for (c, moved, link) in on {
             let rule = program(c.pid).and_then(|p| self.cfg.rule_for(&p).cloned());
             let spread = rule.as_ref().is_some_and(|r| respread.contains(&r.key()));
             let wanted: Vec<LinkId> = match rule.map(|r| r.target) {
                 Some(Target::Link(id)) => vec![id],
                 Some(Target::Combined { links, .. }) => links,
-                // Back to the default link, if it was redirected.
-                None => default.iter().cloned().collect(),
+                // Back to the default link, if it was redirected. Else it is
+                // where Windows or the program put it.
+                None if moved => default.iter().cloned().collect(),
+                None => continue,
             };
             let usable: Vec<&LinkId> = wanted.iter().filter(|id| usable(id)).collect();
             if !usable.is_empty() && !usable.contains(&&link) || spread && usable.len() > 1 {
@@ -898,7 +959,10 @@ impl EngineCore {
         // addresses it captured before and still captures count.
         let still: HashSet<IpAddr> = divert::outbound_sources(&links).into_iter().collect();
         self.captured.retain(|a, _| still.contains(a));
-        if let Some(mut flows) = lock_flows(&self.shared, self.flows_wait) {
+        let shared = self.shared.clone();
+        if let Some(mut flows) = lock_flows(&shared, self.flows_wait) {
+            flows.forget_asleep();
+            let uprooted = Self::uprooted(&flows, &self.links, &links);
             Self::rescue_udp(&mut self.next_port, &mut flows, &links, Instant::now());
             for old in &self.links {
                 for a in old.addrs().filter(|a| !new_addrs.contains(a)) {
@@ -928,6 +992,7 @@ impl EngineCore {
             if lan.is_some() && lan != divert::bypassed_lan(&self.links) {
                 flows.retire_remotes(&|ip| divert::bypasses_router(ip, &links));
             }
+            self.replant(&mut flows, uprooted, &links, Instant::now());
             *self.shared.ports.lock().unwrap_or_else(|e| e.into_inner()) =
                 divert::Ports { held: flows.held_ports(), left: flows.left_ports() };
             drop(flows);
@@ -1934,10 +1999,10 @@ mod tests {
             assert_eq!(sent_from(&c, &m.tuple), None);
             let phone = Some("172.20.10.2".parse().unwrap());
             let home = Some("192.168.1.20".parse().unwrap());
-            // Each return to an address is from a port not used before.
+            // Each switch is to a port not used before.
             let mut used = HashSet::from([m.tuple.local.port()]);
             let steps = [
-                ("{TETHER}", phone, 1, false),
+                ("{TETHER}", phone, 1, true),
                 ("{TETHER}", phone, 0, false),
                 (wifi_id.as_str(), home, 1, true),
                 ("{TETHER}", phone, 1, true),
@@ -2006,6 +2071,8 @@ mod tests {
     /// real filters, flow table and rewriting, once every 20 ms each way.
     struct Match {
         core: EngineCore,
+        /// The connections there really are: `core` hears of them later.
+        real: Vec<Link>,
         server: Server,
         now: Instant,
         sockets: Vec<(SocketAddr, u32)>,
@@ -2022,13 +2089,16 @@ mod tests {
 
     impl Match {
         fn new(to: &str, links: Vec<Link>, follows: Follows) -> Match {
-            let mut core = core(target(to), links);
+            let mut core = core(target(to), links.clone());
             let now = Instant::now();
-            core.on_socket_event(a_match(), game(), now);
+            // Without a router nobody hears of the socket.
+            if core.links().iter().any(|l| l.is_default && l.has_addr(a_match().tuple.local.ip())) {
+                core.on_socket_event(a_match(), game(), now);
+            }
             let server = Server { client: None, known: HashSet::new(), follows };
             let sockets = vec![("0.0.0.0:27015".parse().unwrap(), 1234)];
             let (unheard, deaf, worst) = Default::default();
-            Match { core, server, now, sockets, notices: Vec::new(), unheard, deaf, worst }
+            Match { core, real: links, server, now, sockets, notices: Vec::new(), unheard, deaf, worst }
         }
 
         fn rule(&mut self, to: &str) {
@@ -2036,12 +2106,19 @@ mod tests {
         }
 
         fn links(&mut self, links: Vec<Link>) {
+            self.links_late(links, Duration::ZERO);
+        }
+
+        /// The connections change, and the app notices `late`.
+        fn links_late(&mut self, links: Vec<Link>, late: Duration) {
+            self.real = links.clone();
+            self.play(late);
             self.core.on_links(links);
             self.core.filters_applied(self.now);
         }
 
         fn carries(&self, ip: IpAddr) -> bool {
-            self.core.links().iter().any(|l| l.usable() && l.has_addr(ip))
+            self.real.iter().any(|l| l.usable() && l.has_addr(ip))
         }
 
         /// Plays on. Returns the longest time either side heard nothing.
@@ -2066,8 +2143,14 @@ mod tests {
                 let mut table = shared.flows.lock().unwrap();
                 (self.unheard, self.deaf) = (self.unheard + STEP, self.deaf + STEP);
 
-                let mut p = build_v4_udp("192.168.1.20", "155.133.1.1", 27015, 27020, b"move");
+                // Windows sends it from the address of the default connection.
+                let home = self.real.iter().find(|l| l.is_default).and_then(|l| l.v4).unwrap().to_string();
+                let mut p = build_v4_udp(&home, "155.133.1.1", 27015, 27020, b"move");
                 if divert::outbound_filter_matches(&links, &held, &p) {
+                    let t = outbound_tuple(&p).unwrap();
+                    if on_outbound(&mut table, &mut p.clone(), now, &|_| None) == Action::Pass && table.route(&t).is_none() {
+                        table.insert_undecided(t, now);
+                    }
                     let a = on_outbound(&mut table, &mut p, now, &|id| links.iter().find(|l| l.id == *id).map(|l| l.if_index));
                     let t = outbound_tuple(&p).unwrap();
                     // Out the connection its address is on.
@@ -2109,7 +2192,7 @@ mod tests {
                 }
                 drop(table);
                 let got = inbound_tuple(&p).unwrap();
-                if got.local == MATCH.parse().unwrap() {
+                if got.local.port() == 27015 && self.carries(got.local.ip()) {
                     assert_eq!(got.remote, SERVER.parse().unwrap());
                     self.deaf = Duration::ZERO;
                 }
@@ -2169,6 +2252,78 @@ mod tests {
         }
     }
 
+    /// The phone when it is the only connection, or was chosen as the default.
+    fn main_phone() -> Link {
+        Link { is_default: true, ..tether(true) }
+    }
+
+    /// What Windows does by itself when the default connection changes counts
+    /// too: a server ignores a game that comes back to an address it left.
+    #[test]
+    fn a_match_outlives_a_cable_that_is_plugged_in_or_pulled() {
+        let wifi_id = wifi().id.0;
+        let other = Link { is_default: false, ..wifi() };
+        for alone in [vec![main_phone()], vec![other, main_phone()]] {
+            for late in [Duration::ZERO, STEP, SECOND / 5] {
+                for starts_alone in [true, false] {
+                    let both = vec![wifi(), tether(true)];
+                    let what = format!("{} connection(s), {late:?} late, {starts_alone}", alone.len());
+                    let mut m = Match::new("{TETHER}", if starts_alone { alone.clone() } else { both.clone() }, Follows::AtOnce);
+                    assert!(m.play(20 * SECOND) <= 2 * STEP, "{what}");
+                    for n in 0..4 {
+                        let now_alone = (n % 2 == 0) != starts_alone;
+                        m.links_late(if now_alone { alone.clone() } else { both.clone() }, late);
+                        let gap = m.play([5 * SECOND, 70 * SECOND, SECOND][n % 3]);
+                        assert!(gap <= late + 3 * STEP, "{what}, change {n}: {gap:?}");
+                        // Switched by hand meanwhile, there and back.
+                        for to in [&wifi_id, "{TETHER}"] {
+                            m.rule(to);
+                            assert!(m.play(5 * SECOND) <= 3 * STEP, "{what}, after change {n}, to {to}");
+                        }
+                    }
+                    assert_eq!(m.notices, [""; 0], "{what}");
+                }
+            }
+        }
+    }
+
+    /// The same after the game was switched back to the cable.
+    #[test]
+    fn a_match_that_was_switched_back_outlives_the_cable() {
+        let wifi_id = wifi().id.0;
+        for late in [Duration::ZERO, STEP, SECOND / 5] {
+            let both = vec![wifi(), tether(true)];
+            let mut m = Match::new("{TETHER}", both.clone(), Follows::AtOnce);
+            m.play(5 * SECOND);
+            for n in 0..4 {
+                m.rule(&wifi_id);
+                assert!(m.play(20 * SECOND) <= STEP);
+                assert_eq!(m.client_ip(), "192.168.1.20");
+                m.links_late(vec![main_phone()], late);
+                let gap = m.play(90 * SECOND);
+                assert!(gap <= late + 3 * STEP, "{late:?} late, pulled {n}: {gap:?}");
+                assert_eq!(m.client_ip(), "172.20.10.2");
+                m.links_late(both.clone(), late);
+                let gap = m.play(20 * SECOND);
+                assert!(gap <= late + 3 * STEP, "{late:?} late, back {n}: {gap:?}");
+                m.rule("{TETHER}");
+                assert!(m.play(5 * SECOND) <= STEP);
+            }
+            assert_eq!(m.notices, [""; 0]);
+        }
+    }
+
+    /// LanControl was restarted, so it does not know where the game was.
+    #[test]
+    fn a_first_switch_is_from_a_port_the_server_does_not_know() {
+        let mut m = Match::new(&wifi().id.0, vec![wifi(), tether(true)], Follows::AtOnce);
+        m.server.known.insert("172.20.10.2:27015".parse().unwrap());
+        m.play(5 * SECOND);
+        m.rule("{TETHER}");
+        assert!(m.play(20 * SECOND) <= STEP);
+        assert_eq!(m.client_ip(), "172.20.10.2");
+    }
+
     /// Its match is not lost, and the user hears why nothing changed.
     #[test]
     fn a_server_that_does_not_follow_keeps_its_client() {
@@ -2213,6 +2368,45 @@ mod tests {
             }
             assert_eq!(m.notices, [""; 0]);
         }
+    }
+
+    /// The game's socket talked to the server over the phone already.
+    #[test]
+    fn a_running_match_is_switched_to_a_connection_where_its_port_is_taken() {
+        let mut c = core(target("{TETHER}"), vec![wifi(), tether(true)]);
+        let m = a_match().tuple;
+        c.on_socket_event(ev(1234, Proto::Udp, "172.20.10.2:27015", "155.133.1.1:27020"), game(), Instant::now());
+        c.shared().flows.lock().unwrap().insert_undecided(m, Instant::now());
+        assert_eq!(c.align_udp(&[("0.0.0.0:27015".parse().unwrap(), 1234)], |_| game(), Instant::now()).len(), 1);
+        assert_eq!(sent_from(&c, &m), Some("172.20.10.2".parse().unwrap()));
+    }
+
+    /// Dota asks some servers every two minutes only. Windows tells of such
+    /// a flow once, so it must not be forgotten in between.
+    #[test]
+    fn a_flow_that_was_silent_for_minutes_goes_the_same_way() {
+        let mut c = core(target("{TETHER}"), vec![wifi(), tether(true)]);
+        let (m, start) = (a_match(), Instant::now());
+        c.on_socket_event(m, game(), start);
+        let route = |c: &EngineCore, s: u32| {
+            use crate::divert::logic::on_outbound;
+            let mut p = crate::testutil::build_v4_udp("192.168.1.20", "155.133.1.1", 27015, 27020, b"ping");
+            on_outbound(&mut c.shared().flows.lock().unwrap(), &mut p, start + s * SECOND, &|_| None);
+            crate::packet::outbound_tuple(&p).unwrap().local.ip().to_string()
+        };
+        for s in 0..=240 {
+            c.on_tick(start + s * SECOND);
+            if s % 120 == 0 {
+                assert_eq!(route(&c, s), "172.20.10.2", "after {s} s");
+            }
+            // It does not keep the router, though.
+            assert_eq!(c.has_udp_redirects(), s % 120 < 60, "after {s} s");
+        }
+        // Not after a change: then it is decided anew.
+        c.on_tick(start + 330 * SECOND);
+        c.set_config(target(&wifi().id.0));
+        assert_eq!(route(&c, 340), "192.168.1.20");
+        assert!(c.shared().flows.lock().unwrap().route(&m.tuple).is_none());
     }
 
     /// The router started, or the phone was connected, during the match.
@@ -3313,6 +3507,18 @@ mod tests {
         assert_eq!(down.misplaced(&all, program, &none), []);
         down.set_config(Config { rules: vec![Rule::new(GAME, Target::Link(id("{GONE}")))], ..Default::default() });
         assert_eq!(down.misplaced(&all, program, &none), []);
+    }
+
+    /// As when a cable is plugged in: what programs without a rule have open
+    /// on the phone, which was the default until then, goes on there.
+    #[test]
+    fn connections_without_a_rule_are_not_closed_when_the_default_changes() {
+        let mut c = core(cfg_game_to_tether(), vec![main_phone()]);
+        c.on_links(vec![wifi(), tether(true)]);
+        c.filters_applied(Instant::now());
+        let call = Conn { local: "172.20.10.2:50000".parse().unwrap(), remote: "1.1.1.1:443".parse().unwrap(), pid: 2, open: true };
+        let other = |_| Some(r"C:\b\browser.exe".into());
+        assert_eq!(c.misplaced(&[call], other, &HashSet::new()), []);
     }
 
     #[test]

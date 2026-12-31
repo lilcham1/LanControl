@@ -15,6 +15,12 @@ const TCP_CLOSING: Duration = Duration::from_secs(2);
 /// After [`FlowTable::switch`], replies to the address left behind are still
 /// the flow's until none came for this long.
 const LINGER: Duration = Duration::from_secs(15);
+/// How long an expired UDP flow's route is kept for its next packet. Games
+/// send to some servers every two minutes only, and Windows tells of a flow
+/// just once.
+const ASLEEP: Duration = Duration::from_secs(5 * 60);
+/// Most routes kept so.
+const ASLEEP_MAX: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -27,8 +33,6 @@ struct Entry {
     route: Route,
     /// The source port the redirect gives it, if not its own.
     port: Option<u16>,
-    /// The addresses it has used.
-    been: Vec<IpAddr>,
     /// After a switch, until the peer answers at the new address.
     trial: Option<Trial>,
     history: Option<Box<History>>,
@@ -47,7 +51,6 @@ struct Trial {
     /// The last route it was answered on, and its source port there.
     from: Route,
     from_port: Option<u16>,
-    began: Instant,
     /// The first packet sent on the new route.
     sent: Option<Instant>,
     /// The last answer that still came to the old address.
@@ -91,8 +94,10 @@ impl History {
         }
     }
 
-    fn text(&self) -> String {
-        format!("sent {:?}, answered {:?}, old address {:?}", self.sent, self.answered, self.old)
+    /// `None` for a flow that was silent.
+    fn text(&self) -> Option<String> {
+        let some = [&self.sent, &self.answered, &self.old].into_iter().flatten().any(|n| *n > 0);
+        some.then(|| format!("sent {:?}, answered {:?}, old address {:?}", self.sent, self.answered, self.old))
     }
 }
 
@@ -110,6 +115,8 @@ pub struct FlowTable {
     /// Reply tuples that switched flows had before, and when a packet last
     /// came there: a peer goes on sending to the old address for a while.
     lingering: HashMap<InboundKey, Old>,
+    /// Expired UDP flows, and when they did: see [`ASLEEP`].
+    asleep: HashMap<FiveTuple, (Route, Option<u16>, Instant)>,
     /// What became of switches, for the log.
     reports: Vec<String>,
     /// A UDP flow was made Default because nobody decided it in time.
@@ -177,18 +184,12 @@ impl FlowTable {
     }
 
     pub fn insert(&mut self, key: FiveTuple, route: Route, now: Instant) {
-        self.insert_as(key, route, None, Vec::new(), now);
+        self.insert_as(key, route, None, now);
     }
 
-    fn insert_as(&mut self, key: FiveTuple, route: Route, port: Option<u16>, mut been: Vec<IpAddr>, now: Instant) {
+    fn insert_as(&mut self, key: FiveTuple, route: Route, port: Option<u16>, now: Instant) {
         self.remove(&key);
-        let ip = match &route {
-            Route::Redirect { rewritten_local, .. } => *rewritten_local,
-            Route::Default => key.local.ip(),
-        };
-        if !been.contains(&ip) {
-            been.push(ip);
-        }
+        self.asleep.remove(&key);
         if route == Route::Default {
             self.lingering.remove(&(key.proto, key.local, key.remote));
         }
@@ -216,7 +217,7 @@ impl FlowTable {
             }
             self.redirects += 1;
         }
-        let e = Entry { route, port, been, trial: None, history: None, created: now, last_seen: now, fin_out: false, fin_in: false, closing_since: None };
+        let e = Entry { route, port, trial: None, history: None, created: now, last_seen: now, fin_out: false, fin_in: false, closing_since: None };
         self.due.push(Reverse((e.expires_at(key.proto), key)));
         self.flows.insert(key, e);
         if self.due.len() > 2 * self.flows.len() + DUE_SLACK {
@@ -228,21 +229,19 @@ impl FlowTable {
     /// address it had keeps reaching the program. `port`: the source port of
     /// a redirect, if not the flow's own.
     pub fn switch(&mut self, key: FiveTuple, route: Route, port: Option<u16>, now: Instant) {
-        let mut been = Vec::new();
         let mut trial = None;
         if let Some(e) = self.flows.get_mut(&key) {
-            been = std::mem::take(&mut e.been);
             // Not answered since the last switch: that route is no way back.
             trial = e.trial.take().or_else(|| {
-                Some(Trial { from: e.route.clone(), from_port: e.port, began: now, sent: None, old_answer: None })
+                Some(Trial { from: e.route.clone(), from_port: e.port, sent: None, old_answer: None })
             });
-            self.reports.extend(e.history.take().map(|h| h.text()));
+            self.reports.extend(e.history.take().and_then(|h| h.text()));
             let old = (key.proto, route_addr(&key, &e.route, e.port), key.remote);
             self.lingering.insert(old, Old { flow: key, seen: now, left: now });
         }
-        self.insert_as(key, route, port, been, now);
+        self.insert_as(key, route, port, now);
         if let Some(e) = self.flows.get_mut(&key) {
-            e.trial = trial.map(|t| Trial { began: now, sent: None, old_answer: None, ..t });
+            e.trial = trial.map(|t| Trial { sent: None, old_answer: None, ..t });
             e.history = Some(History::new(now));
         }
     }
@@ -274,7 +273,7 @@ impl FlowTable {
         let whole = Duration::from_secs(HISTORY as u64);
         for e in self.flows.values_mut() {
             if e.history.as_ref().is_some_and(|h| now.saturating_duration_since(h.began) >= whole) {
-                self.reports.extend(e.history.take().map(|h| h.text()));
+                self.reports.extend(e.history.take().and_then(|h| h.text()));
             }
         }
         std::mem::take(&mut self.reports)
@@ -310,10 +309,12 @@ impl FlowTable {
     }
 
     /// The ports of sockets whose flows left the default link: what still
-    /// comes to them there must be captured.
+    /// comes to them there must be captured. Also of flows that were put back
+    /// there, for a while: the log says whether they are answered.
     pub fn left_ports(&self) -> Vec<u16> {
-        let mut ports: Vec<u16> =
-            self.lingering.iter().filter(|((_, at, _), old)| *at == old.flow.local).map(|((_, at, _), _)| at.port()).collect();
+        let left = self.lingering.iter().filter(|((_, at, _), old)| *at == old.flow.local).map(|((_, at, _), _)| at.port());
+        let back = self.flows.iter().filter(|(_, e)| e.route == Route::Default && e.history.is_some()).map(|(k, _)| k.local.port());
+        let mut ports: Vec<u16> = left.chain(back).collect();
         ports.sort_unstable();
         ports.dedup();
         ports
@@ -355,9 +356,26 @@ impl FlowTable {
         ports
     }
 
-    /// Whether the flow has ever used the local address `ip`.
-    pub fn was_at(&self, key: &FiveTuple, ip: IpAddr) -> bool {
-        self.flows.get(key).is_some_and(|e| e.been.contains(&ip))
+    /// Forgets a flow whose program sends from another address now.
+    pub fn forget(&mut self, key: &FiveTuple) {
+        self.remove(key);
+        self.lingering.retain(|_, old| old.flow != *key);
+    }
+
+    /// Brings an expired UDP flow back as it was. Returns whether it did.
+    pub fn wake(&mut self, key: &FiveTuple, now: Instant) -> bool {
+        let Some((route, port, since)) = self.asleep.remove(key) else { return false };
+        let fits = route == Route::Default || self.can_rewrite_to(key, route_addr(key, &route, port));
+        if !fits || now.saturating_duration_since(since) >= ASLEEP {
+            return false;
+        }
+        self.insert_as(*key, route, port, now);
+        true
+    }
+
+    /// When rules or links changed: what was decided may be wrong now.
+    pub fn forget_asleep(&mut self) {
+        self.asleep.clear();
     }
 
     /// The source port a redirected flow gets, if not its own.
@@ -430,7 +448,7 @@ impl FlowTable {
         if let Some(e) = self.flows.get_mut(&orig) {
             e.last_seen = now;
             if new {
-                self.answered.extend(e.trial.take().map(|t| now.saturating_duration_since(t.began)));
+                self.answered.extend(e.trial.take().map(|t| now.saturating_duration_since(t.sent.unwrap_or(now))));
                 if let Some(h) = &mut e.history {
                     History::count(h.began, &mut h.answered, now);
                 }
@@ -478,6 +496,9 @@ impl FlowTable {
             && let Some(e) = self.flows.get_mut(seen)
         {
             e.last_seen = now;
+            if let Some(h) = &mut e.history {
+                History::count(h.began, &mut h.answered, now);
+            }
         }
     }
 
@@ -513,6 +534,7 @@ impl FlowTable {
     /// 2 s ago. Looks only at flows that may be due.
     pub fn expire(&mut self, now: Instant) -> usize {
         self.lingering.retain(|_, old| now.saturating_duration_since(old.seen) < LINGER);
+        self.asleep.retain(|_, (_, _, since)| now.saturating_duration_since(*since) < ASLEEP);
         let mut n = 0;
         while let Some(Reverse((at, k))) = self.due.peek().copied() {
             if at > now {
@@ -522,6 +544,9 @@ impl FlowTable {
             let Some(e) = self.flows.get(&k) else { continue }; // removed already
             let real = e.expires_at(k.proto);
             if real <= now {
+                if k.proto == Proto::Udp && self.asleep.len() < ASLEEP_MAX {
+                    self.asleep.insert(k, (e.route.clone(), e.port, now));
+                }
                 self.remove(&k);
                 n += 1;
             } else if real > at {
@@ -534,7 +559,17 @@ impl FlowTable {
         n
     }
 
+    /// No switch is undone to a route that is gone.
+    fn end_trials(&mut self, gone: impl Fn(&LinkId, IpAddr) -> bool) {
+        for e in self.flows.values_mut() {
+            if e.trial.as_ref().is_some_and(|t| matches!(&t.from, Route::Redirect { link, rewritten_local } if gone(link, *rewritten_local))) {
+                e.trial = None;
+            }
+        }
+    }
+
     pub fn retire_link(&mut self, link: &LinkId) -> usize {
+        self.end_trials(|l, _| l == link);
         let dead: Vec<FiveTuple> = self
             .flows
             .iter()
@@ -550,6 +585,7 @@ impl FlowTable {
     /// Removes redirects whose rewritten local is `addr`, and any flow whose
     /// original local IP is `addr`.
     pub fn retire_address(&mut self, addr: IpAddr) -> usize {
+        self.end_trials(|_, a| a == addr);
         self.lingering.retain(|(_, at, _), old| at.ip() != addr && old.flow.local.ip() != addr);
         let dead: Vec<FiveTuple> = self
             .flows
@@ -1158,6 +1194,82 @@ mod tests {
         assert!(!t.is_taken(Proto::Tcp, sa("192.168.1.5:50000")));
         t.insert(key, redirect(tether(), "172.20.10.2"), t0);
         assert!(!t.take_default_created_before(&key, t0 + Duration::from_secs(60)), "never a redirect");
+    }
+
+    /// A switch that failed, as in a real match: the log must say whether
+    /// the peer answers after the way back.
+    #[test]
+    fn a_flow_that_was_put_back_is_watched_for_a_while() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut t = FlowTable::new();
+        let key = ft(Proto::Udp, "192.168.1.5:50000", "1.1.1.1:27015");
+        t.insert(key, Route::Default, t0);
+        t.switch(key, redirect(tether(), "172.20.10.2"), Some(47001), t0);
+        for n in 0..5 {
+            t.lookup_outbound(&key, t0 + s(n));
+            assert_eq!(t.cut_off(&key, t0 + s(n)), n > 0);
+        }
+        assert_eq!(t.failed_trials(t0 + s(4)), [key]);
+        assert_eq!(t.undo_switch(key, t0 + s(5)), Some(Route::Default));
+        assert_eq!(t.left_ports(), [50000], "captured, to be counted");
+        assert!(!t.cut_off(&key, t0 + s(6)));
+        t.touch_own(&key, t0 + s(6));
+        let reports = t.take_reports(t0 + s(21));
+        assert_eq!(reports.len(), 2, "{reports:?}");
+        assert!(reports[1].contains("answered [0, 1, 0"), "{reports:?}");
+        t.expire(t0 + s(21));
+        assert_eq!(t.left_ports(), [0; 0], "not for ever");
+        assert!(t.take_answered().is_empty());
+    }
+
+    #[test]
+    fn a_switch_is_not_undone_to_a_connection_that_is_gone() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let key = ft(Proto::Udp, "192.168.1.5:50000", "1.1.1.1:27015");
+        let old = ft(Proto::Udp, "172.20.10.2:50000", "1.1.1.1:27015");
+        for by_link in [true, false, true] {
+            let mut t = FlowTable::new();
+            t.insert(key, redirect(tether(), "172.20.10.2"), t0);
+            t.switch(key, redirect(eth(), "192.168.1.5"), Some(47001), t0);
+            t.lookup_outbound(&key, t0);
+            assert!(t.cut_off(&old, t0 + s(3)));
+            assert_eq!(t.failed_trials(t0 + s(4)), [key]);
+            if by_link { t.retire_link(&tether()) } else { t.retire_address("172.20.10.2".parse().unwrap()) };
+            assert!(t.failed_trials(t0 + s(4)).is_empty());
+            assert!(t.route(&key).is_some());
+        }
+    }
+
+    /// How long the peer took, not how long the program was silent.
+    #[test]
+    fn a_quiet_flow_is_not_reported_as_slow() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut t = FlowTable::new();
+        let key = ft(Proto::Udp, "192.168.1.5:50000", "1.1.1.1:27015");
+        t.insert(key, Route::Default, t0);
+        t.switch(key, redirect(tether(), "172.20.10.2"), Some(47001), t0);
+        assert!(t.take_reports(t0 + s(20)).is_empty(), "nothing to tell");
+        t.lookup_outbound(&key, t0 + s(50));
+        t.lookup_inbound(&ft(Proto::Udp, "172.20.10.2:47001", "1.1.1.1:27015"), t0 + s(51));
+        assert_eq!(t.take_answered(), [s(1)]);
+    }
+
+    #[test]
+    fn an_expired_flow_does_not_take_an_address_that_another_one_got() {
+        let (t0, s) = (Instant::now(), Duration::from_secs);
+        let mut t = FlowTable::new();
+        let key = ft(Proto::Udp, "192.168.1.5:50000", "1.1.1.1:27015");
+        let other = ft(Proto::Udp, "192.168.1.5:50001", "1.1.1.1:27015");
+        t.insert(key, Route::Default, t0);
+        t.switch(key, redirect(tether(), "172.20.10.2"), Some(47001), t0);
+        assert_eq!(t.expire(t0 + s(61)), 1);
+        t.insert(other, Route::Default, t0 + s(62));
+        t.switch(other, redirect(tether(), "172.20.10.2"), Some(47001), t0 + s(62));
+        assert!(!t.wake(&key, t0 + s(63)));
+        assert_eq!(t.route(&key), None, "decided anew");
+        // Nor after a long time.
+        assert_eq!(t.expire(t0 + s(130)), 1);
+        assert!(!t.wake(&other, t0 + s(431)));
     }
 
     #[test]
